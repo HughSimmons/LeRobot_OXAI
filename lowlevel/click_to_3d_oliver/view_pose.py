@@ -70,7 +70,7 @@ CHECK_FRAMES = (
 BOARD_CLEARANCE_MM = 100.0
 BOARD_BORDER_MM = 30.0  # the board's wooden frame beyond the 8 x 8 squares
 TABLE_CLEARANCE_MM = 15.0  # beside the board, above the table (base z = 0)
-MAX_SPEED_DEG_S = 30.0  # fastest any joint moves (probe_xy_pose's default)
+MAX_SPEED_DEG_S = 60.0  # fastest any joint moves (30, probe_xy_pose's default, before 2026-11-24)
 COMMAND_DELAY_S = 1.0 / 240.0
 MAX_ROLL_CHANGE_DEG = 180.0
 START_TOLERANCE_DEG = 1.5  # the held arm may have drifted this much since planning

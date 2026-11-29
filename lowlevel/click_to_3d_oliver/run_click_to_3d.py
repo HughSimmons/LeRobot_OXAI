@@ -7,8 +7,10 @@ Keys:
   m      asset menu (fisheye / stationary / URDF / mount)
   u      launch mount calibration (separate process)
   v      launch 3D scene visualiser
-  l      tripod grid overlay on / off (default on): the board grid c's tripod pose predicts,
-         a1 / h8 labelled. Off the real lines = a bad c pose or a moved tripod: press c
+  l      grid overlay on / off (default on): the board grid each view's pose predicts, a1 / h8
+         labelled. Tripod: off the real lines = a bad c pose or a moved tripod: press c. Wrist:
+         drawn only on a wrist frame that has a pose (c's, or an --fk-repose frame's), so off
+         lines there show that pose's error
   space  click on the views frozen at c (the arm may move between clicks). With --fk-repose
          (and --robot): click on a fresh wrist frame instead, posed from c + forward kinematics
   r      resume live preview
@@ -18,6 +20,16 @@ Keys:
   o      compensation for a and k: OFF -> BASELINE (hand-measured offsets only, k only) -> ON
   k      pick the piece at the click before last, place it on the last click's square centre,
          at the positions from the route b is on (ruler or cv); the run's metadata records it
+  d      like k (same two clicks, b route, o compensation, i piece type), but the trajectory is
+         Asha's dls_nullspace planner (lowlevel/planner/click_bridge.py): ~0.5 s analytic plan
+         from the arm's live pose, no PyBullet physics check, empty board. Gripper tilt can be
+         12-47 deg off vertical away from the near files (printed as a note, not refused)
+  i      piece type k and d pick: rook (scanned mesh) -> pawn -> knight -> bishop -> queen -> king,
+         each a cylinder of its height gripped at its own height (--piece; sizes in
+         move_to_click.PIECE_TYPES, only the rook measured)
+  s      k's sim search on / off (--no-pick-sim starts off). Off: k skips the ~35 s PyBullet
+         build and uses the default grasp and place offsets, checked only for IK reach, so a
+         pick the sim would have refused goes to the arm. metadata.json records lookup_simulated
   a      move the gripper to the last click (prompts in the terminal; --compensate, --above-mm)
   b      base_mm (a's target, and both of k's points) from: the ruler-measured board centre /
          the camera-detected board, cv (wrist camera c pose + kinematics + mount) (--base)
@@ -67,6 +79,7 @@ from click3d_shared import (
     SQUARE_MM,
     board_to_base_mm,
     T_base_board_mm,
+    _ensure_lowlevel_on_path,
     algebraic_from_xy,
     append_session_log,
     arm_held,
@@ -95,6 +108,7 @@ from click3d_shared import (
     point_board_to_base,
     pose_from_square_corners,
     project_points,
+    refine_pose_with_grid,
     project_ray_polyline,
     ray_plane_z0,
     ray_ray_midpoint,
@@ -114,7 +128,7 @@ from click3d_shared import (
     T_base_camera_mm,
 )
 from calib_board_pose import camera_origin_board, invert, rotation_angle_deg  # lib/, on sys.path via click3d_shared
-from move_to_click import MoveRefused, move_to_click, pick_piece, pick_targets, plan_move
+from move_to_click import PIECE_NAMES, MoveRefused, move_to_click, pick_piece, pick_targets, piece_type, plan_move
 from view_pose import (
     VIEW_POSE_PATH,
     ViewMoveRefused,
@@ -226,7 +240,7 @@ class App:
         self.move_result = None  # its MoveResult, None if it raised
         self.recorder: TripodRecorder | None = None  # films the tripod view during a --robot move
         self.side_view: np.ndarray | None = None  # the last tripod frame shown, markers drawn
-        self.show_side_grid = True  # l: the board grid c's tripod pose predicts, on the tripod view
+        self.show_side_grid = True  # l: the board grid each view's pose predicts, on both views
         self.mode = "live"
         self.status = "press c to calibrate"
         self.help_lines: list[str] = []
@@ -251,6 +265,8 @@ class App:
         self.menu_index = 0
         self.menu_categories = ["fisheye", "stationary", "urdf", "mount"]
         self.manual_corners = args.manual_corners
+        # How c's last wrist / tripod poses were fitted (refine_pose_with_grid's info).
+        self.pose_fit: dict = {}
         # Gold-mask mode (g): square being segmented, SAM state per view, panel layouts.
         self.gold_session_id: str | None = None
         self.gold_square: str | None = None
@@ -403,6 +419,40 @@ class App:
             f"Click on the {'LEFT (wrist)' if wrist else 'RIGHT (stationary)'} image",
         ]
 
+    def fit_c_pose(self, pose: np.ndarray, pts: np.ndarray, view: str) -> np.ndarray:
+        """Refit a 4-corner c pose to every detected corner (refine_pose_with_grid).
+
+        Skipped with --four-corner-pose, or in manual-corner mode (f), where the detected corners
+        aren't trusted. The result is printed and saved in calibration.json's pose_fit.
+        """
+        wrist = view == "wrist"
+        if self.args.four_corner_pose:
+            info = {"method": "4corner", "reason": "--four-corner-pose"}
+        elif self.manual_corners:
+            info = {"method": "4corner", "reason": "manual corner clicks"}
+        else:
+            pose, info = refine_pose_with_grid(
+                pose,
+                self.wrist_grid if wrist else self.side_grid,
+                self.K_wrist if wrist else self.K_side,
+                pts,
+                self.label_square,
+                upright=not wrist,
+            )
+        self.pose_fit[view] = info
+        print(f"c {view} pose: {info}")
+        return pose
+
+    def pose_fit_text(self) -> str:
+        parts = []
+        for view in ("wrist", "side"):
+            info = self.pose_fit.get(view, {})
+            if info.get("method") == "grid":
+                parts.append(f"{view} grid {info['corners']} corners {info['rms_px']:.1f}px")
+            elif info:
+                parts.append(f"{view} 4-corner")
+        return ", ".join(parts)
+
     def finish_wrist_label(self) -> None:
         pts = np.asarray(self.label_points[:4], dtype=np.float64)
         pose = pose_from_square_corners(pts, self.label_square, self.K_wrist)
@@ -410,6 +460,7 @@ class App:
             self.status = "pose rejected - green = a1-near, then the other three counter-clockwise in the image"
             self.label_points = []
             return
+        pose = self.fit_c_pose(pose, pts, "wrist")
         self.T_board_wrist = self.T_board_wrist_c = pose
         self.cal_view = (self.frozen_wrist, self.frozen_side, list(self.frozen_joints or []))
         self.wrist_pose_source, self.repose_info = "c", None
@@ -424,9 +475,10 @@ class App:
             self.status = "pose rejected - green = a1-near, then the other three counter-clockwise in the image"
             self.label_points = []
             return
+        pose = self.fit_c_pose(pose, pts, "side")
         self.T_board_side = pose
         self.mode = "ready"
-        self.status = "calib ok (saved) - space to click"
+        self.status = f"calib ok (saved; {self.pose_fit_text()}) - space to click"
         self.help_lines = []
         self.save_calibration()
 
@@ -445,6 +497,8 @@ class App:
             "K_wrist": np.asarray(self.K_wrist, dtype=np.float64).tolist(),
             # The tripod lens T_board_side was solved with; a reload under another one is refused.
             "K_side": np.asarray(self.K_side, dtype=np.float64).tolist(),
+            # How each pose was fitted: "grid" (all detected corners) or "4corner", and why.
+            "pose_fit": self.pose_fit,
         }
         (calib_dir / "calibration.json").write_text(json.dumps(calibration, indent=2) + "\n", encoding="utf-8")
 
@@ -478,6 +532,7 @@ class App:
         self.T_board_side = np.asarray(calibration["T_board_side"], dtype=np.float64)
         self.K_wrist = np.asarray(calibration["K_wrist"], dtype=np.float64)
         self.label_square = calibration["square"]
+        self.pose_fit = dict(calibration.get("pose_fit", {}))  # absent before 2026-11-24 (4-corner)
         self.frozen_wrist, self.frozen_side, self.frozen_joints = wrist, side, list(calibration["joints"])
         self.cal_view = (wrist, side, list(calibration["joints"]))
         self.mode = "ready"
@@ -1071,13 +1126,52 @@ class App:
             self.status = "finish the current step before picking (k)"
             return
         piece, square, robot = self.prev_result, self.last_result, self.args.robot
-        compensate, baseline = self.args.compensate, self.args.baseline
+        compensate, baseline, kind = self.args.compensate, self.args.baseline, self.args.piece
+        simulate = not self.args.no_pick_sim
         self.run_in_background(
             "PICK",
             lambda on_move: pick_piece(
-                piece, square, compensate=compensate, baseline=baseline, robot=robot, on_move=on_move
+                piece, square, compensate=compensate, baseline=baseline, robot=robot, piece=kind,
+                simulate=simulate, on_move=on_move,
             ),
         )
+
+    def planned_pick_at_click(self) -> None:
+        """d: k's two clicks, planned by Asha's dls_nullspace (planner/click_bridge.py), no sim check."""
+        if self.prev_result is None or self.last_result is None:
+            self.status = "click the piece, then its destination square, then d"
+            return
+        if self.mode not in ("live", "ready"):
+            self.status = "finish the current step before picking (d)"
+            return
+        try:
+            _ensure_lowlevel_on_path()  # LeRobot_OXAI/lowlevel, where planner/ lives
+            from planner.click_bridge import pick_piece_planned
+        except ImportError as exc:
+            self.status = f"d needs lowlevel/planner and its deps (numpy, scipy, pybullet): {exc}"
+            print(self.status)
+            return
+        piece, square, robot = self.prev_result, self.last_result, self.args.robot
+        compensate, baseline, kind = self.args.compensate, self.args.baseline, piece_type(self.args.piece)
+        self.run_in_background(
+            "PLANNED_PICK",
+            lambda on_move: pick_piece_planned(
+                piece, square, compensate=compensate, baseline=baseline, robot=robot,
+                piece_kind=kind, on_move=on_move,
+            ),
+        )
+
+    def pick_sim_label(self) -> str:
+        return "OFF (default offsets, IK check only)" if self.args.no_pick_sim else "ON"
+
+    def toggle_pick_sim(self) -> None:
+        self.args.no_pick_sim = not self.args.no_pick_sim
+        self.status = f"k's sim search {self.pick_sim_label()}"
+
+    def cycle_piece_type(self) -> None:
+        names = list(PIECE_NAMES)
+        self.args.piece = names[(names.index(self.args.piece) + 1) % len(names)]
+        self.status = f"k picks a {piece_type(self.args.piece).label()}"
         
 
 
@@ -1172,8 +1266,12 @@ class App:
             "ready",
             "asset_menu",
         )
+        # The wrist pose (T_board_wrist) belongs to the frozen wrist frame (c's, or an
+        # --fk-repose frame), not to a live one taken after the arm may have moved.
+        wrist_posed = False
         if self.mode in frozen_modes and self.frozen_wrist is not None:
             wrist = self.frozen_wrist.copy()
+            wrist_posed = True
             if self.mode == "enter_gold_square":
                 side = self.frozen_side.copy()  # the tripod frame gold-mask will segment
             else:
@@ -1192,6 +1290,9 @@ class App:
             and self.mode not in ("enter_square", "label_wrist", "label_side")
         ):
             draw_board_overlay(side, self.T_board_side, self.K_side)
+            # Same on the wrist view (undistorted, so K_wrist's pinhole projection holds).
+            if wrist_posed and self.T_board_wrist is not None and self.K_wrist is not None:
+                draw_board_overlay(wrist, self.T_board_wrist, self.K_wrist)
         if self.mode == "click_side" and self.polyline is not None:
             draw_ray_polyline(side, self.polyline)
         # Rings on both views from c onward, so a square complete in both can be picked.
@@ -1230,13 +1331,16 @@ class App:
             f"mount: {self.mount.kind} ({self.mount.urdf_source})  assets: {'BACKUP' if backup else 'local'}",
             f"cams: wrist={camera_label(self.wrist_camera)} side={camera_label(self.stationary_camera)}",
             f"c calib  m assets  u mount  v 3d  g gold{'' if GOLD_IMPORT_ERROR is None else ' (n/a)'}",
-            f"l tripod grid: {'on' if self.show_side_grid else 'off'}",
+            f"l grid overlay: {'on' if self.show_side_grid else 'off'}",
             "x swap  space click  r live  q quit",
             f"e save view pose  w go to view pose ({'saved' if VIEW_POSE_PATH.is_file() else 'none saved'})",
             f"f corner clicks: {'MANUAL' if self.manual_corners else 'snap to detected'}",
             f"a move to click (compensate {'on' if self.args.compensate else 'off'}, +{self.args.above_mm:g} mm)",
             "k pick: click before last -> last click's square",
+            "d planned pick: same clicks, Asha's dls_nullspace, no sim check",
+            f"i piece: {piece_type(self.args.piece).label()}",
             f"o compensation: {self.compensation_label()}",
+            f"s k sim search: {self.pick_sim_label()}",
             f"b base_mm from: {self.base_source_label()}",
             self.wrist_pose_label(),
         ]
@@ -1399,7 +1503,7 @@ class App:
             self.launch_visualizer()
         elif key == ord("l"):
             self.show_side_grid = not self.show_side_grid
-            self.status = f"tripod grid overlay {'on' if self.show_side_grid else 'off'}"
+            self.status = f"grid overlay {'on' if self.show_side_grid else 'off'}"
         elif key == ord("f"):
             self.manual_corners = not self.manual_corners
             if self.mode in ("label_wrist", "label_side"):
@@ -1412,6 +1516,10 @@ class App:
             self.move_to_last_click()
         elif key == ord("k"):
             self.pick_piece_at_click()
+        elif key == ord("d"):
+            self.planned_pick_at_click()
+        elif key == ord("i"):
+            self.cycle_piece_type()
         elif key == ord("p"):
             self.status = "pick is k now (and move is a); p runs the grasp inside gold-mask (g)"
         elif key == ord("w"):
@@ -1428,6 +1536,8 @@ class App:
             self.status = f"compensation {self.compensation_label()} for a and k"
         elif key == ord("b"):
             self.toggle_base_source()
+        elif key == ord("s"):
+            self.toggle_pick_sim()
         elif key == ord("r"):
             self.mode = "live"
             self.status = "live preview"
@@ -1848,15 +1958,26 @@ def main() -> None:
         help="Start in baseline mode for k (hand-measured offsets only, no friction/sag model); o toggles",
     )
     parser.add_argument(
+        "--no-pick-sim",
+        action="store_true",
+        help="Start with k's sim search off (default offsets, IK reach check only); s toggles",
+    )
+    parser.add_argument(
         "--above-mm",
         type=float,
-        default=0.0,
-        help="a: put the fixed-jaw tip this far above the clicked point (default 0 = at the point)",
+        default=10.0,
+        help="a: put the fixed-jaw tip this far above the clicked point (default 10; 0 = at the point)",
     )
     parser.add_argument(
         "--manual-corners",
         action="store_true",
         help="Start with manual corner clicks (no snapping to detected corners); f toggles",
+    )
+    parser.add_argument(
+        "--four-corner-pose",
+        action="store_true",
+        help="c: keep the pose from the 4 clicked corners only (default: refit it to every "
+        "detected board corner, falling back to the 4 corners if that fit fails its checks)",
     )
     parser.add_argument(
         "--base",
@@ -1871,6 +1992,13 @@ def main() -> None:
         help="space takes a fresh wrist frame and poses it from the c calibration + forward kinematics "
         "+ mount at that frame's joints, so c needn't be redone after the arm moves (needs --robot). "
         "Expect ~5 mm board error, worst 12-15 mm; each frame is saved under output/sessions/fk_repose/",
+    )
+    parser.add_argument(
+        "--piece",
+        choices=PIECE_NAMES,
+        default="rook",
+        help="Piece type k picks: the rook's scanned mesh, or a cylinder of the piece's size gripped at "
+        "its height (move_to_click.PIECE_TYPES); i cycles",
     )
     parser.add_argument("--smoke", action="store_true", help="Headless verification on demo pair")
     args = parser.parse_args()

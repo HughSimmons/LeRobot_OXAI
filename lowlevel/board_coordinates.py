@@ -4,13 +4,20 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import os
 from typing import Sequence
 
 
 FILES = "abcdefgh"
 DEFAULT_BOARD_ORIGIN = (0.2926, 0.0, 0.029)
 DEFAULT_SQUARE_SIZE = 0.04125
-DEFAULT_PIECE_TARGET_Z_OFFSET = 0.04
+# Height the grasp (and the place) aims at, above the board origin. The sim and the real-arm
+# runner put the origin at the centre of the 10 mm board slab, 5 mm below its top, so 0.04 is
+# 35 mm above the board top: the rook's grasp. LOOKUP_GRASP_Z_OFFSET_M changes it for a
+# shorter or taller piece (click_to_3d_oliver's piece selector sets it for both runs).
+DEFAULT_PIECE_TARGET_Z_OFFSET = float(os.environ.get("LOOKUP_GRASP_Z_OFFSET_M", "0.04"))
+if not 0.0 < DEFAULT_PIECE_TARGET_Z_OFFSET < 0.2:
+    raise ValueError(f"LOOKUP_GRASP_Z_OFFSET_M must be between 0 and 0.2 m, got {DEFAULT_PIECE_TARGET_Z_OFFSET!r}")
 
 
 @dataclass(frozen=True)

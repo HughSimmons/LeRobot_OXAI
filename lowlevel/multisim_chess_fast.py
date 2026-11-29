@@ -20,7 +20,7 @@ from chess_traj import (
     temporary_home_joints,
     xyz_homeref_with_error,
 )
-from board_coordinates import location_label, location_world_xy
+from board_coordinates import DEFAULT_PIECE_TARGET_Z_OFFSET, location_label, location_world_xy
 from testkinematics import kinematics
 BOARD_SQUARE_SIZE = float(os.environ.get("SIM_BOARD_SQUARE_SIZE", "0.04125"))
 board_origin = (
@@ -220,6 +220,24 @@ CYLINDER_PIECE_MASS = 0.05
 CYLINDER_PIECE_BASE_Z = board_origin[2] + 0.04
 CYLINDER_PIECE_LIFTED_Z_THRESHOLD = board_origin[2] + 0.05
 CYLINDER_PIECE_DROPPED_Z_THRESHOLD = board_origin[2] + 0.035
+# A cylinder sized for one chess piece type (click_to_3d_oliver's piece selector sets these).
+# With either set, the cylinder stands on the board top and its thresholds follow the rook's
+# rule: dropped = its standing centre height, lifted = 20 mm above that. Without them the
+# cylinder keeps the constants above, so older cylinder lookups replay unchanged.
+_cylinder_height_env = os.environ.get("LOOKUP_CYLINDER_HEIGHT_M", "").strip()
+_cylinder_radius_env = os.environ.get("LOOKUP_CYLINDER_RADIUS_M", "").strip()
+CYLINDER_PIECE_SIZED = bool(_cylinder_height_env or _cylinder_radius_env)
+if CYLINDER_PIECE_SIZED:
+    CYLINDER_PIECE_HEIGHT = float(_cylinder_height_env or CYLINDER_PIECE_HEIGHT)
+    CYLINDER_PIECE_RADIUS = float(_cylinder_radius_env or CYLINDER_PIECE_RADIUS)
+    if not (0.005 <= CYLINDER_PIECE_HEIGHT <= 0.15 and 0.003 <= CYLINDER_PIECE_RADIUS <= 0.03):
+        raise ValueError(
+            "LOOKUP_CYLINDER_HEIGHT_M must be 0.005-0.15 and LOOKUP_CYLINDER_RADIUS_M 0.003-0.03, "
+            f"got {CYLINDER_PIECE_HEIGHT!r}, {CYLINDER_PIECE_RADIUS!r}"
+        )
+    CYLINDER_PIECE_BASE_Z = BOARD_TOP_Z + CYLINDER_PIECE_HEIGHT / 2.0
+    CYLINDER_PIECE_DROPPED_Z_THRESHOLD = CYLINDER_PIECE_BASE_Z
+    CYLINDER_PIECE_LIFTED_Z_THRESHOLD = CYLINDER_PIECE_BASE_Z + 0.02
 CYLINDER_PIECE_DYNAMICS = {
     "lateralFriction": 1.0,
     "rollingFriction": 0.001,
@@ -393,13 +411,15 @@ def cylinder_piece_config():
         "lifted_z_threshold": CYLINDER_PIECE_LIFTED_Z_THRESHOLD,
         "dropped_z_threshold": CYLINDER_PIECE_DROPPED_Z_THRESHOLD,
         "collision_model": "cylinder",
+        "sized": CYLINDER_PIECE_SIZED,
     }
 
 
 def active_piece_config():
-    if PIECE_MODEL == "rook_kiri":
-        return rook_kiri_piece_config()
-    return cylinder_piece_config()
+    config = rook_kiri_piece_config() if PIECE_MODEL == "rook_kiri" else cylinder_piece_config()
+    # Where the grasp aims, above the board origin (LOOKUP_GRASP_Z_OFFSET_M, board_coordinates.py).
+    config["grasp_target_z_offset"] = DEFAULT_PIECE_TARGET_Z_OFFSET
+    return config
 
 
 PIECE_CONFIG = active_piece_config()

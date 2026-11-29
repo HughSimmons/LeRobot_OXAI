@@ -54,15 +54,88 @@ VIA_CLEARANCE_MM = 50.0  # via at least this far above a raised target
 # surface so the jaw never aims into the board.
 MAX_BELOW_SURFACE_MM = 5.0
 MAX_ABOVE_SURFACE_MM = 200.0  # well above any piece
-# Pick-and-place (p): the sim piece for build_general_xy_lookup.py and run_real_so101 (they
-# must match), and the builder's grasp search size: 0 tries one grasp (~35 s), 1 searches more.
-PICK_SIM_ENV = {"LOOKUP_PIECE_MODEL": "rook_kiri", "ROOK_KIRI_COLLISION_MODEL": "banded_hulls"}
+# Pick-and-place (k): the sim piece for build_general_xy_lookup.py and run_real_so101 (they
+# must match; pick_sim_env builds it from the piece type), and the builder's grasp search size:
+# 0 tries one grasp (~35 s), 1 searches more.
 PICK_GRID_RADIUS = 0
+
+
+@dataclass(frozen=True)
+class PieceType:
+    """A chess piece k can pick: the sim model and where the grasp aims.
+
+    The rook is the scanned mesh; the others are a cylinder of the piece's height, with the
+    radius of the part the jaws close on. grasp_below_top_mm is how far below the piece's top
+    the grasp aims: the rook's grasp is 5 mm below its 40 mm top (35 mm above the board).
+    """
+
+    name: str
+    height_mm: float
+    radius_mm: float  # cylinder radius where the jaws close; unused for the rook's mesh
+    grasp_below_top_mm: float
+    measured: bool  # False: placeholder size, measure the real piece and edit PIECE_TYPES
+
+    @property
+    def grasp_above_board_mm(self) -> float:
+        return self.height_mm - self.grasp_below_top_mm
+
+    @property
+    def grasp_z_offset_m(self) -> float:
+        # Above the board origin, which the sim and run_real put 5 mm below the board top.
+        return (5.0 + self.grasp_above_board_mm) / 1000.0
+
+    def label(self) -> str:
+        sizes = f"{self.height_mm:g} mm tall, grip {self.grasp_above_board_mm:g} mm up"
+        return f"{self.name} ({sizes}{'' if self.measured else ', UNMEASURED'})"
+
+
+# Only the rook is fully measured. The other heights are Oliver's measurements (2026-11-24); their
+# radii and grip depths are still guesses: measure the body diameter where the jaws close and a
+# good grip height on each real piece, then set measured=True. The grip stays at least
+# MIN_GRASP_ABOVE_BOARD_MM up.
+PIECE_TYPES: tuple[PieceType, ...] = (
+    PieceType("rook", 40.0, 12.0, 5.0, measured=True),
+    PieceType("pawn", 30.0, 9.0, 6.0, measured=False),
+    PieceType("knight", 38.0, 11.0, 8.0, measured=False),
+    PieceType("bishop", 42.0, 10.0, 12.0, measured=False),
+    PieceType("queen", 57.0, 11.0, 16.0, measured=False),
+    PieceType("king", 60.0, 11.0, 20.0, measured=False),
+)
+PIECE_NAMES = tuple(piece.name for piece in PIECE_TYPES)
+MIN_GRASP_ABOVE_BOARD_MM = 15.0  # lower and the jaws' tips meet the board
+
+
+def piece_type(name: str) -> PieceType:
+    for piece in PIECE_TYPES:
+        if piece.name == name:
+            return piece
+    raise ValueError(f"unknown piece type {name!r}; one of {', '.join(PIECE_NAMES)}")
+
+
+def pick_sim_env(piece: PieceType) -> dict[str, str]:
+    """Env for both k subprocesses (builder and run_real): the sim piece and the grasp height."""
+    if piece.grasp_above_board_mm < MIN_GRASP_ABOVE_BOARD_MM:
+        raise MoveRefused(
+            f"{piece.name}'s grip is {piece.grasp_above_board_mm:g} mm above the board, under "
+            f"{MIN_GRASP_ABOVE_BOARD_MM:g} mm: the jaws would hit it (edit PIECE_TYPES)"
+        )
+    env = {"LOOKUP_GRASP_Z_OFFSET_M": f"{piece.grasp_z_offset_m:.6f}"}
+    if piece.name == "rook":
+        return {**env, "LOOKUP_PIECE_MODEL": "rook_kiri", "ROOK_KIRI_COLLISION_MODEL": "banded_hulls"}
+    return {
+        **env,
+        "LOOKUP_PIECE_MODEL": "cylinder",
+        "LOOKUP_CYLINDER_HEIGHT_M": f"{piece.height_mm / 1000.0:.6f}",
+        "LOOKUP_CYLINDER_RADIUS_M": f"{piece.radius_mm / 1000.0:.6f}",
+    }
+# k's move from where the arm was parked to the trajectory start: the furthest-moving joint's speed.
+PICK_START_BRIDGE_DEG_S = 60.0
 # Seconds p takes to close the gripper on the piece, arm held still (run_real's --gripper-close-s).
 PICK_GRIPPER_CLOSE_S = 1.0
-# Seconds p takes to swing back to rest after the place (run_real's --return-s); faster rocks
-# the base on its clamps.
-PICK_RETURN_S = 4.0
+# Seconds p takes to swing back to rest after the place (run_real's --return-s): the pan's ~90 deg
+# at ~60 deg/s. It was 4 s while the base rocked on its old clamps (replaced 2026-11-24); the
+# trajectory's own return (~0.6 s, ~150 deg/s on the pan) is still too fast to send unstretched.
+PICK_RETURN_S = 1.5
 # The sim's arm normally misses by the real arm's offsets and friction band (multisim_chess_fast.py).
 # p plans in an ideal sim instead (angle sent = angle reached), so one trajectory serves both
 # runs and --compensate only changes the commands sent to the real arm.
@@ -243,9 +316,10 @@ def pick_piece_command(
         "--output-dir", str(output_dir),
         "--port", os.environ.get("SO101_PORT", paths.SO101_PORT),
         "--robot-id", os.environ.get("SO101_ID", paths.SO101_ID),
-        # The arm starts wherever it was parked for the clicks: bridge to the trajectory
-        # start (run_real asks first) over 1000 commands, a few seconds, not its 150 (~0.6 s).
-        "--allow-start-bridge", "--start-bridge-steps", "1000",
+        # The arm starts wherever it was parked for the clicks: bridge to the trajectory start
+        # with the furthest-moving joint at PICK_START_BRIDGE_DEG_S (it was a fixed 1000 commands,
+        # ~7 s for a typical 40 deg swing).
+        "--allow-start-bridge", "--start-bridge-speed", f"{PICK_START_BRIDGE_DEG_S:g}",
         # Skip the trajectory's opening at table height beside the robot: bridge straight to
         # waypoint 3, already ~7 cm up, so the gripper doesn't drag on the way to the start.
         "--start-waypoint", "3",
@@ -400,9 +474,23 @@ def centre_error_mm(board_mm: list[float]) -> dict[str, Any]:
 
 
 def pick_piece(
-    from_click: dict[str, Any], to_click: dict[str, Any], *, compensate: bool, baseline: bool, robot: bool, on_move=None
+    from_click: dict[str, Any],
+    to_click: dict[str, Any],
+    *,
+    compensate: bool,
+    baseline: bool,
+    robot: bool,
+    piece: str = "rook",
+    simulate: bool = True,
+    on_move=None,
 ) -> MoveResult:
     """Pick the piece at from_click and place it on the centre of to_click's square.
+
+    piece (PIECE_TYPES) sets the sim model and the grasp height for both runs.
+
+    simulate=False (the click tool's s) skips the PyBullet search: the builder runs with --no-sim,
+    saving the default grasp and place offsets after an IK-only reachability check. Nothing checks
+    that the pickup works, so a move the sim would have refused goes to the arm.
 
     The two x, y come from the route b is on (pick_targets): the ruler-measured board, or the
     camera-detected board (cv). Builds a lookup (build_general_xy_lookup.py, board frame: metres
@@ -420,19 +508,28 @@ def pick_piece(
         return MoveResult(False, "pick refused: the destination click is off the board")
     try:
         targets = pick_targets(from_click, to_click)
-    except MoveRefused as exc:
+        kind = piece_type(piece)
+        sim_env = {**pick_sim_env(kind), **EXACT_TRACKING_ENV}
+    except (MoveRefused, ValueError) as exc:
         return MoveResult(False, f"pick refused: {exc}")
     from_xy, to_xy = targets.from_board_xy_m, targets.to_board_xy_m
     route = "cv" if targets.source == CV_BASE_SOURCE else "ruler"
     from_name = f"{from_click['square']}_click"
     suffix = mode_suffix(compensate, baseline) + ("_cv" if route == "cv" else "")
-    output_dir = paths.REAL_WORLD_RUNS_DIR / "click_picks" / f"{time.strftime('%Y%m%d-%H%M%S')}_{from_name}_to_{to_square}_{suffix}"
+    # Rook runs keep the old name (<time>_<square>_click_to_...), so older tools still read them.
+    piece_part = "" if kind.name == "rook" else f"{kind.name}_"
+    output_dir = paths.REAL_WORLD_RUNS_DIR / "click_picks" / f"{time.strftime('%Y%m%d-%H%M%S')}_{piece_part}{from_name}_to_{to_square}_{suffix}"
     lookup_dir = output_dir / "lookup"  # the builder refuses an existing directory
-    sim_env = {**PICK_SIM_ENV, **EXACT_TRACKING_ENV}
 
     print("\n" + "=" * 72)
-    print(f"PICK ({route}) {from_name} {np.round(from_xy, 4).tolist()} -> {to_square} centre {np.round(to_xy, 4).tolist()} (m from board centre)")
-    print(f"Step 1/2: build the lookup in the ideal sim (~35 s with --grid-radius {PICK_GRID_RADIUS}). Saving to {output_dir}")
+    print(f"PICK ({route}) {kind.label()}")
+    if not kind.measured:
+        print(f"  WARNING: {kind.name}'s size is a placeholder; measure it and edit PIECE_TYPES in move_to_click.py")
+    print(f"  {from_name} {np.round(from_xy, 4).tolist()} -> {to_square} centre {np.round(to_xy, 4).tolist()} (m from board centre)")
+    if simulate:
+        print(f"Step 1/2: build the lookup in the ideal sim (~35 s with --grid-radius {PICK_GRID_RADIUS}). Saving to {output_dir}")
+    else:
+        print(f"Step 1/2: write the lookup WITHOUT the sim (default offsets, IK reach check only). Saving to {output_dir}")
     print("=" * 72, flush=True)
     build = [
         sys.executable, str(lowlevel / "build_general_xy_lookup.py"),
@@ -442,9 +539,13 @@ def pick_piece(
         "--from-name", from_name, "--to-name", to_square,
         "--output-dir", str(lookup_dir),
         "--grid-radius", str(PICK_GRID_RADIUS),
-    ]
+    ] + ([] if simulate else ["--no-sim"])
     code = run_probe(build, lowlevel, sim_env)
     if code != 0:
+        if not simulate:
+            why = "IK can't reach a waypoint" if code == 2 else "the builder errored"
+            print(f"\nPICK REFUSED: {why} (exit {code}).")
+            return MoveResult(False, f"pick refused: {why} (exit {code}, see terminal)")
         why = "the pick failed in sim" if code == 2 else "the builder errored"
         print(f"\nPICK REFUSED: {why} (exit {code}). A larger PICK_GRID_RADIUS searches more grasps.")
         return MoveResult(False, f"pick refused: {why} (exit {code}, see terminal)")
@@ -483,6 +584,16 @@ def pick_piece(
     metadata["to_click"] = to_click
     metadata["from_click_centre_error_mm"] = centre_error_mm(from_click["board_mm"])
     metadata.update(targets.record())
+    # The piece type picked, its sim model and grasp height (absent before 2026-11-24: rook).
+    metadata["piece_type"] = {
+        "name": kind.name,
+        "height_mm": kind.height_mm,
+        "radius_mm": kind.radius_mm,
+        "grasp_below_top_mm": kind.grasp_below_top_mm,
+        "grasp_above_board_mm": kind.grasp_above_board_mm,
+        "measured": kind.measured,
+        "sim_env": pick_sim_env(kind),
+    }
 
     preview = json.loads(preview_path.read_text(encoding="utf-8"))
 
@@ -502,6 +613,9 @@ def pick_piece(
     # Lookups from before the setting existed have no entry and used the legacy gripper.
     lookup = json.loads(lookup_json.read_text(encoding="utf-8"))
     metadata["gripper_model"] = lookup["search"].get("gripper_model", "legacy")
+    # False: s was off, so the lookup holds the default offsets with no sim pickup check
+    # (absent before 2026-11-25: always simulated).
+    metadata["lookup_simulated"] = simulate
 
     with open(metadata_path, "w+") as f:
         json.dump(metadata, f)

@@ -28,6 +28,7 @@ from board_coordinates import (
     world_xy_within_square,
 )
 from chess_traj import (
+    DEFAULT_HOME,
     lift_height_for_square,
     pickupmove_traj_with_metrics,
 )
@@ -113,6 +114,15 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Disable the rook-only donor-bridge and neighbour lower-place-bias "
             "fallbacks normally applied after direct search failures."
+        ),
+    )
+    parser.add_argument(
+        "--no-sim",
+        action="store_true",
+        help=(
+            "Skip the PyBullet search: write the lookup with --grasp-offset and --place-offset "
+            "as given, after checking only that IK reaches every waypoint (FK error under "
+            "multisim_chess_fast.MAX_TRAJECTORY_FK_ERROR). No pickup or placing check."
         ),
     )
     return parser.parse_args()
@@ -332,10 +342,23 @@ def make_joint_bridge(start: np.ndarray, end: np.ndarray, steps: int) -> list[np
 
 def candidate_matches_active_rook(candidate: dict[str, Any]) -> bool:
     piece_config = candidate.get("piece_config", {})
+    active = sim.active_piece_config()
+
+    def same_size(key: str, default: float | None) -> bool:
+        # Candidates saved before these keys existed: the 40 mm cylinder, the rook's grasp height.
+        saved, now = piece_config.get(key, default), active.get(key, default)
+        if saved is None or now is None:
+            return saved is None and now is None
+        return abs(float(saved) - float(now)) < 1e-6
+
     return (
-        piece_config.get("piece_model") == sim.active_piece_config().get("piece_model")
-        and piece_config.get("collision_model")
-        == sim.active_piece_config().get("collision_model")
+        piece_config.get("piece_model") == active.get("piece_model")
+        and piece_config.get("collision_model") == active.get("collision_model")
+        # A pawn-sized cylinder must not reuse a king-sized one's grasp, nor any piece one
+        # planned at another grasp height.
+        and same_size("height", None)
+        and same_size("radius", None)
+        and same_size("grasp_target_z_offset", 0.04)
         # Candidates saved before SIM_GRIPPER_MODEL existed used the legacy gripper.
         and candidate.get("search", {}).get("gripper_model", "legacy") == sim.SIM_GRIPPER_MODEL
     )
@@ -566,6 +589,77 @@ def persist_attempt(
         attempt["database_candidates"].append(database_record)
 
 
+def write_no_sim_lookup(
+    args: argparse.Namespace,
+    output_dir: Path,
+    start: XYPoint,
+    target: XYPoint,
+    move_id: str,
+    lift_height: float,
+    search_metadata: dict[str, Any],
+) -> int:
+    """--no-sim: save the given offsets as the lookup, checked by IK alone (no physics).
+
+    Same schema as a searched lookup, so run_real_so101_from_xy_lookup.py reads it unchanged.
+    The one check is the one run_sim_move makes before any physics: every waypoint's FK must land
+    within MAX_TRAJECTORY_FK_ERROR of its target. Whether the piece is picked up or placed well is
+    not checked.
+    """
+    grasp_offset = np.array(args.grasp_offset, dtype=float)
+    place_offset = np.array(args.place_offset, dtype=float)
+    _, _, traj_metrics = pickupmove_traj_with_metrics(
+        start,
+        target,
+        board_origin=sim.board_origin,
+        GRASP_OFFSET=grasp_offset,
+        PLACE_OFFSET=place_offset,
+        placement_lower_steps=args.placement_lower_steps,
+        lift_height=lift_height,
+    )
+    fk_error = float(traj_metrics["max_fk_error"])
+    reachable = fk_error <= sim.MAX_TRAJECTORY_FK_ERROR
+    metrics = {
+        "simulated": False,
+        "trajectory_fk_error": fk_error,
+        "trajectory_fk_error_events": traj_metrics["fk_error_events"],
+        "trajectory_valid": reachable,
+        "reject_reason": None if reachable else "trajectory_fk_error_too_large",
+        "trajectory_home_joints_deg": DEFAULT_HOME.copy(),
+        "place_offset": place_offset,
+        "lower_place_path_bias": None,
+        "placement_lower_steps": args.placement_lower_steps,
+        "gripper_model": sim.SIM_GRIPPER_MODEL,
+        "piece_model": sim.PIECE_MODEL,
+        "piece_config": sim.active_piece_config(),
+    }
+    payload = {
+        "schema": "continuous_xy_lookup_v1",
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "move_id": move_id,
+        "success": reachable,
+        "input_frame": args.frame,
+        "from_input_xy": list(map(float, args.from_xy)),
+        "to_input_xy": list(map(float, args.to_xy)),
+        "from": start,
+        "to": target,
+        "source_grasp_offset": grasp_offset,
+        "selected_place_offset": place_offset,
+        "metrics": metrics,
+        "search": {**search_metadata, "strategy": "no_sim"},
+        "piece_config": sim.active_piece_config(),
+        "attempts": [],
+    }
+    output_path = output_dir / f"{move_id}.json"
+    output_path.write_text(
+        json.dumps(json_safe(payload), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    print(f"Saved (no sim): {output_path}")
+    print(f"Max FK error {fk_error * 1000:.1f} mm (limit {sim.MAX_TRAJECTORY_FK_ERROR * 1000:.0f} mm)")
+    print(f"Success: {payload['success']}")
+    return 0 if reachable else 2
+
+
 def main() -> int:
     args = parse_args()
     if args.grid_radius < 0 or args.grid_z_radius < 0:
@@ -634,6 +728,12 @@ def main() -> int:
             "factor": CONTINUOUS_NEIGHBOR_BIAS_FACTOR,
         },
     }
+
+    if args.no_sim:
+        search_metadata["no_sim"] = True
+        return write_no_sim_lookup(
+            args, output_dir, start, target, move_id, lift_height, search_metadata
+        )
 
     sim.ensure_physics_connected()
     world = sim.setup_sim_world(start, edge_support_margin=EDGE_SUPPORT_MARGIN)

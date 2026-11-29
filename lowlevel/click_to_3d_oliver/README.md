@@ -121,6 +121,11 @@ access in the operating system's privacy settings.
    accepts a free pixel when one snap is wrong, and `f` turns snapping off for all
    clicks. The stationary view gates corners with a padded LiveChess2FEN board quad
    (rectangular OpenCV crop, then accept/reject); the wrist / overhead view is ungated.
+   Your 4 clicks give a first pose. That pose is then **refit to every detected
+   corner (ring)** on that view (see [Grid fit at `c`](#grid-fit-at-c)), and the status line says
+   which pose was kept (e.g. `side grid 36 corners 1.0px`, or `side 4-corner` when
+   the fit fell back). So click the same 4 corners as before; the rings across the
+   rest of the board now matter too.
 7. Press `u` for mount calibration. Park the arm, press `space` at least three times at **widely different arm rotations** (same square), then `s`. Each capture uses the same corner circuit: green nearest a1, then the other three counter-clockwise in the wrist image. Small nudges are not enough; hand–eye fails when the motion is too small. Every capture is saved as you take it (`output/camera_mount/runs/<date_time>/`), so quitting loses nothing and runs can be solved together later (see [Mount calibration](#mount-calibration)). The click tool reloads the new mount when that window closes.
 8. Press `c` again, then `space`, click a point, `y` (on the board) or `n`
    (above — then click the ray on the stationary view).
@@ -165,10 +170,38 @@ After `space`, the wrist click is the raw undistorted pixel. `y` intersects that
 Or, after `space`, click the tripod (right) view: that ray meets the board plane directly
 (`method` `side_board_plane`, no `y`/`n`, `wrist_px` empty). The tripod view is live, so it sees pieces
 moved since `c`. Click where the piece meets the board, not its top. Accuracy depends on the tripod
-pose from `c`, which comes from one square. With the old assumed 70° lens, checked against the 49
-detected inner corners of a saved calibration (square f4), it was within 0.2 mm near f4, 2–6 mm
-6–12 cm away and 11–28 mm further out. The measured lens should cut the error away from the `c`
-square, but that hasn't been re-checked.
+pose from `c`. When that came from one square's 4 corners (before 2026-11-24, or `--four-corner-pose`),
+it was within 0.3–0.7 mm near the square but 3–5 mm two or more squares away (worst 7.5 mm).
+The grid fit at `c` brings that to about 0.9 mm across the board (next section).
+
+### Grid fit at `c`
+
+Four corners of one 41 mm square pin the camera's position well but its tilt poorly, so the
+error grows away from that square. After your 4 clicks, `c` labels every detected corner with the
+board corner the 4-corner pose puts nearest it (they must land within a quarter-square), fits the
+pose to all of them, relabels and fits again (`refine_pose_with_grid` in `click3d_shared.py`). Both
+views get this; the wrist pose from it is also what `fk-repose` and `base_mm_cv` start from.
+
+It falls back to the 4-corner pose, and says why in the terminal, when: fewer than 6 corners are
+labelled, the fit's reprojection RMS is over 2 px, it moves any clicked corner more than 6 px (a
+wrong click or a mislabelled grid), or it gives an invalid camera pose. It is skipped in manual
+corner mode (`f`), and `--four-corner-pose` turns it off. `calibration.json` records the result as
+`pose_fit` (`method` `grid` / `4corner`, corners used, RMS, camera shift from the 4-corner pose).
+
+Offline test, `grid_pose_accuracy.py` (2026-11-24, two saved calibrations with all pieces set up;
+board error in mm at detected corners not used in the fit, mean (worst)):
+
+| View | 4 clicked corners | Grid fit |
+|---|---|---|
+| Tripod, d5 / d4 | 3.7 (7.5) / 1.9 (4.6) | 0.9 (2.0) / 0.9 (2.9) |
+| Wrist, d5 / d4 | 1.2 (4.0) / 0.4 (1.2) | 0.3 (1.3) / 0.3 (0.8) |
+
+With half the detected corners withheld (as if pieces hid them), the fit still scored ~2 mm on the
+tripod and ~0.6 mm on the wrist on the other half. The 4-corner tripod camera position was up to
+58 mm from the grid fit's. Adding the tripod's measured lens distortion (which the tool ignores) changed
+nothing (< 0.1 mm). The reference is the detector's own corners, so detector error isn't tested,
+and only the camera pose is (not FK, mount or the ruler board centre). Re-run after a `c` with
+`python grid_pose_accuracy.py`. Mount calibration (`u`) still uses 4 corners per capture.
 
 Each saved point is one line in `output/sessions/session_log.jsonl`:
 
@@ -197,18 +230,20 @@ Pixels are in that view’s undistorted image, origin at the top-left, rounded t
 
 | Key | Action |
 | --- | --- |
-| `c` | Calibrate both cameras to the board (extrinsics) |
+| `c` | Calibrate both cameras to the board (extrinsics): 4 clicks per view, then a fit to every detected corner (`--four-corner-pose` turns that off) |
 | `x` | Swap cameras (mounted left, stationary right) |
 | `f` | Corner clicks: snap to detected corners / manual (no snapping). Also in mount calibration; `--manual-corners` starts manual |
 | `h` | Hold the arm where it is (torque on) / release it (torque off; support it first). `--robot` only, also in mount calibration |
 | `m` | Asset menu (fisheye / stationary K / URDF / mount) |
 | `u` | Launch mount calibration |
 | `v` | Open 3D scene visualiser (the last click's nearest square is outlined, with a line from its centre to the click and the x / y distance) |
-| `l` | Tripod grid overlay on / off (default on): the board grid `c`'s tripod pose predicts, drawn on the live tripod view, a1 / h8 labelled. Lines off the real squares, or a1 in the wrong corner, mean a bad pose or a moved tripod: press `c` again. Hidden while `c` is being clicked |
+| `l` | Grid overlay on / off (default on): the board grid each view's pose predicts, a1 / h8 labelled. **Tripod:** drawn on the live tripod view; lines off the real squares, or a1 in the wrong corner, mean a bad pose or a moved tripod: press `c` again. **Wrist:** drawn only on a wrist frame that has a pose: `c`'s frame, or a `--fk-repose` frame after `space`, where off lines show forward kinematics' error for that frame. Not on the live wrist feed (`r`), whose pose isn't known. Hidden on both while `c` is being clicked |
 | `space` | Click on the wrist view frozen at `c` (same image and joints every time), or on the live tripod view (board surface only). With `--fk-repose`: on a fresh wrist frame posed from `c` + forward kinematics |
 | `y` / `n` | After click: on the board / above the board |
 | `a` | Move the gripper to the last click (prompts in the terminal; see below) |
 | `k` | Pick the piece at the click before last and place it on the last click's square centre (see below) |
+| `i` | Piece type `k` picks: rook → pawn → knight → bishop → queen → king (`--piece` starts on one). See [Piece types](#piece-types-i) |
+| `s` | `k`'s sim search ON / OFF (`--no-pick-sim` starts off). OFF skips the ~35 s PyBullet lookup build (`build_general_xy_lookup.py --no-sim`): the lookup gets the default grasp and place offsets, checked only that IK reaches every waypoint. Nothing checks the pickup, so a pick the sim would have refused goes to the arm. The run's `metadata.json` records `lookup_simulated` |
 | `g` | Gold-mask (Asha's): segment one square's piece with SAM on both views; `p` inside it makes the two-view grasp point the last click. See [Gold-mask](#gold-mask-g) |
 | `p` | Only inside gold-mask (save both masks, run the grasp). Outside it, it just says pick is `k` now |
 | `b` | `base_mm` (shown, `a`'s target, and both of `k`'s points) from the ruler-measured board centre / the camera-detected board, cv (`--base cv` starts there). The last two clicks switch too, so `a` and `k` can use the same clicks either way. The panel's `p (ruler)` / `p (cv)` line says which `k` will use |
@@ -277,7 +312,7 @@ What `w` does (`view_pose.py`):
 - **Prints the plan and moves straight away,** with no prompt: anything that fails the checks
   above has already been refused. If the arm is released it turns torque on first: each motor's
   goal is set to where it already is, so the arm just holds. If the arm shifted since planning, the path is planned and
-  checked again from where it is. It then moves at up to 30°/s, keeping the gripper as it is,
+  checked again from where it is. It then moves at up to 60°/s (`view_pose.MAX_SPEED_DEG_S`; 30°/s before 2026-11-24), keeping the gripper as it is,
   and stays held. Each move's start, target and
   landing go to `output/sessions/view_moves.jsonl`, so repeatability can be checked.
 - **Without `--robot`** it's a dry run: plan and check only.
@@ -367,7 +402,7 @@ the terminal:
 2. **Enter** connects to the arm. Support it: connecting turns torque off for a moment.
 3. Probe asks `Move to probe pose? [yes/no]`, moves, and holds. **Enter** returns to rest and releases.
 
-`--above-mm N` stops N mm above the point instead (default 0). Without `--robot`, `a` does the dry
+`--above-mm N` stops N mm above the point instead (default 10; `--above-mm 0` goes to the point itself). Without `--robot`, `a` does the dry
 run only. Each move is saved to `lowlevel/real_world_runs/click_moves/<time>_<square>_<mode>/`, mode `off` or `compensate` (`k` runs end in `off`, `compensate` or `baseline` too):
 `click.json` (the click and the plan) and `probe_xy_pose.json` (commands and joint readings after the move).
 
@@ -388,6 +423,25 @@ Runs before 2026-11-13 always used the ruler, whatever `base_source` their click
 `from_click_centre_error_mm` (`square`, `dx`, `dy`, `dist`) is the piece click's x / y offset from
 its nearest square's centre, height ignored (added 2026-11-24; the `v` scene view draws the same).
 For a piece centred on its square, it is the click's error.
+`piece_type` records the piece `k` picked (below); runs without it are rook picks.
+
+### Piece types (`i`)
+
+`i` picks which piece `k` plans for, shown on the HUD as `i piece: ...`. The rook uses its
+scanned mesh, as before. The other pieces are a cylinder with that piece's height and the radius
+where the jaws close. Each piece also has a grip height: the grasp aims `grasp_below_top_mm`
+below the piece's top (the rook's is 5 mm, so 35 mm above the board). `k` passes the sizes and
+grip height to the lookup builder and to `run_real_so101_from_xy_lookup.py` as env vars
+(`LOOKUP_CYLINDER_HEIGHT_M`, `LOOKUP_CYLINDER_RADIUS_M`, `LOOKUP_GRASP_Z_OFFSET_M`), so the sim and
+the arm use the same piece. The runner refuses a lookup planned at another grip height. Runs other
+than rook have the piece in their folder name, e.g. `<time>_pawn_e4_click_to_e5_off/`.
+
+**Only the rook is fully measured.** In `PIECE_TYPES` (`move_to_click.py`), the other pieces' heights
+are measured (2026-11-24: pawn 30, knight 38, bishop 42, queen 57, king 60 mm), but their radii and
+grip depths are guesses. `k` prints a warning and the HUD shows `UNMEASURED` until you measure them
+and set `measured=True`. A grip under 15 mm above the board is refused.
+The sim's jaw and board friction are the rook's (`multisim_chess_fast.py`); a piece with a different
+finish may need its own.
 
 With `--robot`, every `a` and `k` also films the tripod view, with the `1` / `2` click markers, from
 the moment the arm starts moving (not during the planning and dry run) until the move ends, and saves it as `tripod.mp4` in that run's folder (`click_moves/` or

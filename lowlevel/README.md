@@ -187,6 +187,14 @@ changing the code.
   and verify must use the *same* env vars, since the replay scores against
   whatever collision geometry the lookup was built with.
 
+  For other chess pieces, `LOOKUP_CYLINDER_HEIGHT_M` / `LOOKUP_CYLINDER_RADIUS_M`
+  size the cylinder (standing on the board top, thresholds following the rook's
+  rule); without them it keeps its old 40 mm constants. `LOOKUP_GRASP_Z_OFFSET_M`
+  (default `0.04`, the rook's grasp, 35 mm above the board top) sets where the
+  grasp and place aim, above the board origin. `run_real_so101_from_xy_lookup.py`
+  re-solves the trajectory at its own grasp height and refuses a lookup built at
+  another one. click_to_3d_oliver's `i` key sets all of these per piece type.
+
   `SIM_GRIPPER_MODEL` picks how the sim gripper is shaped and driven, and must
   also match between build and verify. `legacy` (default, used by every lookup
   so far) collides with the convex hull of each gripper mesh, which puts a

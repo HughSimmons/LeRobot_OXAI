@@ -137,6 +137,7 @@ def plan_pick_place(
     piece: str = DEFAULT_PIECE_SYMBOL,
     piece_height_m: Optional[float] = None,
     piece_radius_m: Optional[float] = None,
+    grasp_z_above_surface_m: Optional[float] = None,
 ):
     kin, planner, checker = _planning_stack(board)
     request = MoveRequest(
@@ -145,6 +146,7 @@ def plan_pick_place(
         moving_piece_symbol=piece,
         moving_piece_height_m=piece_height_m,
         moving_piece_radius_m=piece_radius_m,
+        grasp_z_above_surface_m=grasp_z_above_surface_m,
         start_joints_deg=np.asarray(start_joints_deg, dtype=np.float64).copy(),
         end_joints_deg=DEFAULT_HOME_DEG.copy(),
         gripper_open_deg=GRIPPER_OPEN_DEG,
@@ -170,11 +172,16 @@ def pick_piece_planned(
     robot: bool,
     on_move: Optional[Callable[[], None]] = None,
     piece: Optional[str] = None,
+    piece_kind: Optional[Any] = None,
 ):
     """Pick the piece at ``from_click`` and place it on the centre of ``to_click``'s square.
 
     Returns his ``MoveResult``. The key press that calls this is the go-ahead: there is no extra
     confirmation once the dry plan passes the safety gate (as with ``k``).
+
+    ``piece_kind``: a ``move_to_click.PieceType`` (the click tool's ``i`` choice). When given, its
+    height, radius and grip height (``grasp_above_board_mm``, the same grip k uses) replace the
+    symbol defaults and the ``PLANNER_PIECE_*`` env overrides.
     """
     tools = _load_oliver_tools()
     mtc, shared = tools.move_to_click, tools.shared
@@ -195,6 +202,13 @@ def pick_piece_planned(
     mode = compensation_mode(compensate, baseline)
     symbol = (piece or DEFAULT_PIECE_SYMBOL).strip() or DEFAULT_PIECE_SYMBOL
     height_m, radius_m = _env_m("PLANNER_PIECE_HEIGHT_MM"), _env_m("PLANNER_PIECE_RADIUS_MM")
+    grasp_z_m: Optional[float] = None
+    if piece_kind is not None:
+        height_m = float(piece_kind.height_mm) / 1000.0
+        radius_m = float(piece_kind.radius_mm) / 1000.0
+        grasp_z_m = float(piece_kind.grasp_above_board_mm) / 1000.0
+        symbol = "n" if piece_kind.name == "knight" else piece_kind.name[0]
+    plan_kwargs = dict(piece=symbol, piece_height_m=height_m, piece_radius_m=radius_m, grasp_z_above_surface_m=grasp_z_m)
 
     if not board.is_over_board(to_xy, extra_margin_m=-board.border_margin_m):
         return MoveResult(False, f"pick refused: destination {to_square} maps off the board ({np.round(to_xy * 1000, 1).tolist()} mm)")
@@ -221,8 +235,7 @@ def pick_piece_planned(
 
     try:
         kin, dry_plan = plan_pick_place(
-            board, from_xy, to_xy, start_joints_deg=DEFAULT_HOME_DEG, piece=symbol,
-            piece_height_m=height_m, piece_radius_m=radius_m,
+            board, from_xy, to_xy, start_joints_deg=DEFAULT_HOME_DEG, **plan_kwargs,
         )
     except Exception as exc:  # noqa: BLE001 - IK/planner failures are refusals, not crashes of the click tool
         print(f"\nPICK REFUSED: planning failed: {exc}")
@@ -253,6 +266,10 @@ def pick_piece_planned(
         "board_centre_base_mm": list(shared.BOARD_CENTRE_BASE_MM),
         "gripper_model": "planner_capsule_sdf",
         "piece_symbol": symbol,
+        "piece_type": None if piece_kind is None else piece_kind.name,
+        "piece_height_m": height_m,
+        "piece_radius_m": radius_m,
+        "grasp_z_above_surface_m": grasp_z_m,
         "tilt_notices": notices,
         "dry_plan_duration_s": dry_plan.total_duration_s,
     }
@@ -276,8 +293,7 @@ def pick_piece_planned(
         print(f"Live start joints (deg): {np.round(reading, 2).tolist()}")
         start_urdf = hw.start_urdf_from_reading(reading, compensator)
         kin, plan = plan_pick_place(
-            board, from_xy, to_xy, start_joints_deg=start_urdf, piece=symbol,
-            piece_height_m=height_m, piece_radius_m=radius_m,
+            board, from_xy, to_xy, start_joints_deg=start_urdf, **plan_kwargs,
         )
         cmds = hw.compensate_plan(plan, compensator, mode)
         ok, warnings = safety_gate(plan, hw.compensate_plan(plan, None, "off"), kin)

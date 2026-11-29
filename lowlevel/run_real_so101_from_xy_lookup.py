@@ -12,7 +12,7 @@ from typing import Any, NamedTuple
 
 import numpy as np
 
-from board_coordinates import DEFAULT_BOARD_ORIGIN, XYPoint
+from board_coordinates import DEFAULT_BOARD_ORIGIN, DEFAULT_PIECE_TARGET_Z_OFFSET, XYPoint
 from chess_traj import (
     DEFAULT_HOME,
     normalized_home_joints,
@@ -44,6 +44,7 @@ DEFAULT_REAL_BOARD_ORIGIN = (
 LOOKUP_BOARD_ORIGIN_XY = (float(DEFAULT_BOARD_ORIGIN[0]), float(DEFAULT_BOARD_ORIGIN[1]))
 SIM_STEPS_PER_WAYPOINT = 50
 SIM_TIMESTEP_S = 1.0 / 240.0
+MIN_START_BRIDGE_STEPS = 50  # --start-bridge-speed never bridges in fewer commands (~0.2 s)
 MOTOR_KEYS = (
     "shoulder_pan.pos",
     "shoulder_lift.pos",
@@ -723,6 +724,7 @@ def execute_commands(
     max_start_delta_deg: float,
     allow_start_bridge: bool,
     start_bridge_steps: int,
+    start_bridge_speed_deg_s: float | None = None,
     confirm_start_bridge: bool = True,
     pause_command_index: int | None,
     pickup_pause_s: float,
@@ -750,6 +752,10 @@ def execute_commands(
                     "Move closer to the trajectory start or rerun with "
                     "--allow-start-bridge."
                 )
+            if start_bridge_speed_deg_s is not None:
+                # Paced by speed instead: the joint that moves furthest goes at this rate.
+                step_deg = start_bridge_speed_deg_s * command_delay
+                start_bridge_steps = max(MIN_START_BRIDGE_STEPS, int(np.ceil(first_delta / step_deg)))
             if start_bridge_steps <= 0:
                 raise ValueError("--start-bridge-steps must be positive")
 
@@ -907,6 +913,16 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--start-bridge-steps", type=int, default=150)
     parser.add_argument(
+        "--start-bridge-speed",
+        type=float,
+        default=None,
+        help=(
+            "With --allow-start-bridge: pace the bridge so the joint that moves furthest goes at "
+            "this many deg/s (at least MIN_START_BRIDGE_STEPS commands), instead of a fixed "
+            "--start-bridge-steps."
+        ),
+    )
+    parser.add_argument(
         "--yes",
         action="store_true",
         help="With --allow-start-bridge: move to the trajectory start without asking first.",
@@ -983,6 +999,15 @@ def main() -> int:
     lookup = json.loads(lookup_path.read_text(encoding="utf-8"))
     if lookup.get("schema") != "continuous_xy_lookup_v1":
         raise ValueError(f"Unsupported lookup schema in {lookup_path}")
+    # The trajectory is re-solved here at this process's grasp height
+    # (LOOKUP_GRASP_Z_OFFSET_M), so it must be the one the lookup was planned at.
+    planned_grasp_z = lookup.get("piece_config", {}).get("grasp_target_z_offset", 0.04)
+    if abs(float(planned_grasp_z) - DEFAULT_PIECE_TARGET_Z_OFFSET) > 1e-6:
+        raise ValueError(
+            f"{lookup_path.name} was planned with grasp height {planned_grasp_z} m above the board "
+            f"origin but LOOKUP_GRASP_Z_OFFSET_M gives {DEFAULT_PIECE_TARGET_Z_OFFSET} m here; "
+            "run with the same value the lookup was built with"
+        )
 
     waypoints, closeidx, metadata = build_trajectory_from_lookup(
         lookup,
@@ -1123,6 +1148,7 @@ def main() -> int:
             allow_start_bridge=args.allow_start_bridge,
             confirm_start_bridge=not args.yes,
             start_bridge_steps=args.start_bridge_steps,
+            start_bridge_speed_deg_s=args.start_bridge_speed,
             pause_command_index=pause_command_index,
             pickup_pause_s=args.pickup_pause_s,
             start_index=start_index,

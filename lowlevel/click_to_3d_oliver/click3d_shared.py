@@ -962,6 +962,106 @@ def pose_from_square_corners(
     return None
 
 
+# Grid fit at c (refine_pose_with_grid). Offline (grid_pose_accuracy.py, 2026-11-24, two saved
+# calibrations with all pieces on): board error at held-out corners 1.9-3.7 mm -> ~0.9 mm on the
+# tripod, 0.4-1.2 -> 0.3 mm on the wrist; worst labelling 0.75 of the 0.5-square limit.
+GRID_FIT_MIN_CORNERS = 6
+GRID_FIT_LABEL_MARGIN = 0.5  # a corner is labelled if within this fraction of half the local spacing
+GRID_FIT_MAX_RMS_PX = 2.0  # refit rejected if its reprojection RMS is worse than this
+GRID_FIT_MAX_CLICK_PX = 6.0  # ...or if it moves any of the 4 clicked corners further than this
+
+
+def _label_grid_corners(
+    pose: np.ndarray, corners: np.ndarray, camera_matrix: np.ndarray, square_mm: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Board positions of the detected corners a pose explains: (image_points, object_points)."""
+    lattice = np.array(
+        [[i * square_mm, j * square_mm, 0.0] for j in range(9) for i in range(9)], dtype=np.float64
+    )
+    proj, _ = project_points(lattice, pose, camera_matrix)
+    proj = np.asarray(proj, dtype=np.float64).reshape(-1, 2)
+    d = np.linalg.norm(corners[:, None, :] - proj[None, :, :], axis=2)
+    idx = d.argmin(axis=1)
+    near = d[np.arange(len(corners)), idx]
+    pd = np.linalg.norm(proj[:, None, :] - proj[None, :, :], axis=2)
+    np.fill_diagonal(pd, np.inf)
+    spacing = pd.min(axis=1)[idx]
+    keep = near < GRID_FIT_LABEL_MARGIN * spacing / 2.0
+    vals, counts = np.unique(idx[keep], return_counts=True)
+    dup = set(vals[counts > 1].tolist())
+    keep &= np.array([int(i) not in dup for i in idx], dtype=bool)
+    return corners[keep], lattice[idx[keep]]
+
+
+def refine_pose_with_grid(
+    pose: np.ndarray,
+    grid: np.ndarray | None,
+    camera_matrix: np.ndarray,
+    clicked_px: np.ndarray,
+    square: str,
+    square_mm: float = SQUARE_MM,
+    *,
+    upright: bool = False,
+) -> tuple[np.ndarray, dict]:
+    """Refit c's 4-corner pose to every detected board corner it labels.
+
+    Four corners of one square pin the camera's position well but its tilt poorly, so error grows
+    away from that square. Each detected inner corner is labelled with the board corner the
+    4-corner pose puts nearest it, a pose is fitted to all of them, they are relabelled with it
+    and it is fitted again. The refit is kept only if it is a valid camera pose, fits within
+    GRID_FIT_MAX_RMS_PX and keeps the 4 clicked corners within GRID_FIT_MAX_CLICK_PX of the clicks;
+    otherwise the 4-corner pose is returned. Same lens model as pose_from_square_corners (K only).
+
+    Returns (pose, info); info["method"] is "grid" or "4corner" and says why.
+    """
+    info: dict[str, Any] = {"method": "4corner"}
+    if grid is None:
+        info["reason"] = "no corners detected"
+        return pose, info
+    corners = np.asarray(grid, dtype=np.float64).reshape(-1, 2)
+    K = np.asarray(camera_matrix, dtype=np.float64)
+    dist = np.zeros(5, dtype=np.float64)
+    current = pose
+    for _ in range(2):
+        img, obj = _label_grid_corners(current, corners, K, square_mm)
+        if len(img) < GRID_FIT_MIN_CORNERS:
+            info["reason"] = f"only {len(img)} corners labelled"
+            return pose, info
+        R_cb = current[:3, :3].T
+        rvec0 = cv2.Rodrigues(R_cb)[0]
+        tvec0 = (-R_cb @ current[:3, 3]).reshape(3, 1)
+        ok, rvec, tvec = cv2.solvePnP(
+            obj, img.reshape(-1, 1, 2), K, dist, rvec0, tvec0,
+            useExtrinsicGuess=True, flags=cv2.SOLVEPNP_ITERATIVE,
+        )
+        if not ok:
+            info["reason"] = "solvePnP failed"
+            return pose, info
+        rotation = cv2.Rodrigues(np.asarray(rvec, dtype=np.float64))[0]
+        current = invert(se3(rotation, np.asarray(tvec, dtype=np.float64).reshape(3)))
+    if not acceptable_pose(current, upright=upright):
+        info["reason"] = "grid fit gave an invalid camera pose"
+        return pose, info
+    proj, _ = project_points(obj, current, K)
+    rms = float(np.sqrt(np.mean(np.sum((np.asarray(proj).reshape(-1, 2) - img) ** 2, axis=1))))
+    clicks_proj, _ = project_points(square_corner_points_board(square, square_mm), current, K)
+    click_px = float(np.linalg.norm(np.asarray(clicks_proj).reshape(-1, 2) - np.asarray(clicked_px).reshape(-1, 2), axis=1).max())
+    info.update(
+        corners=int(len(img)),
+        rms_px=round(rms, 2),
+        click_px=round(click_px, 2),
+        camera_shift_mm=round(float(np.linalg.norm(current[:3, 3] - pose[:3, 3])), 1),
+    )
+    if rms > GRID_FIT_MAX_RMS_PX:
+        info["reason"] = f"grid fit RMS {rms:.1f} px > {GRID_FIT_MAX_RMS_PX}"
+        return pose, info
+    if click_px > GRID_FIT_MAX_CLICK_PX:
+        info["reason"] = f"grid fit moves a clicked corner {click_px:.1f} px > {GRID_FIT_MAX_CLICK_PX}"
+        return pose, info
+    info["method"] = "grid"
+    return current, info
+
+
 def detect_grid(
     image_bgr: np.ndarray,
     *,
