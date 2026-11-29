@@ -85,17 +85,23 @@ def style(ax) -> None:
         ax.spines[side].set_visible(False)
 
 
-def plot_rmse(schemes: list[tuple[str, list[dict]]], spread: dict, out: Path) -> None:
-    """One row of panels per hold-out scheme (title, held-out predictions)."""
+def plot_rmse(schemes: list[tuple[str, list[dict]]], spread: dict, out: Path, title: str | None = None) -> None:
+    """One row of panels per hold-out scheme (title, held-out predictions). An empty `spread`
+    leaves out the dashed repeat-spread line; `title` adds a figure title above the legend."""
     fig, grid = plt.subplots(len(schemes), 3, figsize=(13, 4.3 * len(schemes)), facecolor=SURFACE,
                              sharey=True, squeeze=False)
-    for axes, (title, rows) in zip(grid, schemes):
+    for axes, (scheme_title, rows) in zip(grid, schemes):
         rmse_row(axes, rows, spread)
-        axes[0].set_ylabel(f"{title}\n\nheld-out RMSE (°)", color=INK2)
+        axes[0].set_ylabel(f"{scheme_title}\n\nheld-out RMSE (°)", color=INK2)
     grid[0, 0].set_ylim(bottom=0)
     handles, labels = grid[0, 0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc="upper center", ncol=5, frameon=False, fontsize=9, bbox_to_anchor=(0.5, 1.0))
-    fig.tight_layout(rect=(0, 0, 1, 0.97 if len(schemes) > 1 else 0.92))
+    top = 1.0
+    if title:
+        fig.suptitle(title, y=0.995, fontsize=15, color=INK, fontweight="bold")
+        top = 0.97 if len(schemes) > 1 else 0.94
+    fig.legend(handles, labels, loc="upper center", ncol=5, frameon=False, fontsize=9, bbox_to_anchor=(0.5, top))
+    legend_room = (0.015 if title else 0.03) if len(schemes) > 1 else (0.04 if title else 0.08)
+    fig.tight_layout(rect=(0, 0, 1, top - legend_room))
     fig.savefig(out, dpi=150, facecolor=SURFACE)
     plt.close(fig)
 
@@ -107,7 +113,7 @@ def rmse_row(axes, rows: list[dict], spread: dict) -> None:
         tick_labels = []
         for g, lifting in enumerate((False, True)):
             own = [r for r in rows if r["joint"] == joint and r["lifting"] == lifting]
-            tick_labels.append(f"arriving {'up' if lifting else 'down'}\n({'against' if lifting else 'with'} gravity)\nn = {len(own)}")
+            tick_labels.append(("lifting\n(against gravity)" if lifting else "lowering") + f"\nn = {len(own)}")
             measured = np.array([r["measured_error_deg"] for r in own])
             for m, (key, name, color) in enumerate(MODELS):
                 predicted = np.array([r[key] for r in own]) if key else np.zeros(len(own))
@@ -167,6 +173,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--fit", type=Path, default=SWEEP_DIR / "friction_sag_fit.json")
     parser.add_argument("--out-dir", type=Path, default=SWEEP_DIR / "plots")
+    parser.add_argument("--title", default=None, help="figure title for the RMSE plot (default: none)")
+    parser.add_argument("--no-repeat-line", action="store_true",
+                        help="leave out the dashed 'same move repeated' line on the RMSE plot")
+    parser.add_argument("--rmse-name", default="friction_sag_rmse.png",
+                        help="file name for the RMSE plot inside --out-dir")
     args = parser.parse_args()
 
     fit = json.loads(args.fit.read_text(encoding="utf-8"))
@@ -180,11 +191,12 @@ def main() -> int:
     offsets = np.array([fit["offsets_deg"][name] for name in JOINT_NAMES], dtype=float)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    plot_rmse(schemes, repeat_spread(offsets), args.out_dir / "friction_sag_rmse.png")
+    spread = {} if args.no_repeat_line else repeat_spread(offsets)
+    plot_rmse(schemes, spread, args.out_dir / args.rmse_name, title=args.title)
     # The residuals use the strictest scheme available (the last one).
     title, rows = schemes[-1]
     plot_residuals(rows, f"Held out: {title}", args.out_dir / "friction_sag_residuals.png")
-    print(f"saved: {args.out_dir / 'friction_sag_rmse.png'}\nsaved: {args.out_dir / 'friction_sag_residuals.png'}")
+    print(f"saved: {args.out_dir / args.rmse_name}\nsaved: {args.out_dir / 'friction_sag_residuals.png'}")
     return 0
 
 
