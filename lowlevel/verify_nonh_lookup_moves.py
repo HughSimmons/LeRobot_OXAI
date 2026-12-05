@@ -567,6 +567,8 @@ def run_saved_entry(
         "move_key": move_key,
         "test_mode": test_mode,
         "replay_mode": replay_mode,
+        "lookup_board_origin": lookup.get("metadata", {}).get("board_origin"),
+        "replay_board_origin": list(sim.board_origin),
         "saved_donor": saved_donor,
         "bridge_rebuild_error": bridge_rebuild_error,
         "neighbor_prefix_bias_rebuild_error": neighbor_prefix_bias_rebuild_error,

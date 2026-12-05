@@ -1140,7 +1140,21 @@ def run_sim_move(
     lift_height=None,
     lower_place_path_bias=None,
     trajectory_home_joints=None,
+    stop_after_lift_waypoint_settle_steps=None,
 ):
+    # stop_after_lift_waypoint_settle_steps (default None = unchanged behaviour):
+    # once the lift waypoint (the move right after closeidx, i.e. gripper closed
+    # and risen to lift_height) finishes, step this many more frames to settle,
+    # then return a grasp-only result instead of running the rest of
+    # transport/place/release -- regardless of whether the grasp succeeded or
+    # failed by that point. Triggering on this fixed waypoint (not on
+    # pickup_success) is what gives failed grasps the same speedup as
+    # successful ones: pickup_success never becomes True for a failed grasp, so
+    # a success-only trigger would leave failures running to completion.
+    # Returns a small dict with pickup_success, final_position/final_tilt_deg
+    # (of the grasp, not a placement), and no placement-related fields
+    # (xy_error, release_*, etc. are absent -- callers expecting those must not
+    # use this option).
     if restore_state and from_square != world["from_square"]:
         raise ValueError(f"world was initialized for {world['from_square']}, not {from_square}")
 
@@ -1281,6 +1295,7 @@ def run_sim_move(
         for idx, pos in enumerate(movelist)
     ]
     release_move_idx = find_release_move_index(movelist, closeidx)
+    lift_waypoint_idx = closeidx + 1
     strong_hold_start_idx = None
     if trajectory_override is not None:
         strong_hold_start_idx = trajectory_override.get("strong_hold_start_idx")
@@ -1335,6 +1350,7 @@ def run_sim_move(
 
     pickup_success = False
     piece_was_lifted = False
+    lift_waypoint_complete_step = None
     premature_drop = False
     premature_drop_step = None
     premature_drop_move_idx = None
@@ -1356,6 +1372,13 @@ def run_sim_move(
             # ----------------------------------------
 
             if move_local_step >= move_steps and move_idx < len(moves) - 1:
+
+                if (
+                    stop_after_lift_waypoint_settle_steps is not None
+                    and move_idx == lift_waypoint_idx
+                    and lift_waypoint_complete_step is None
+                ):
+                    lift_waypoint_complete_step = global_step
 
                 move_idx += 1
 
@@ -1481,6 +1504,23 @@ def run_sim_move(
                 # break
                 # return(pickup_success)
                 # sys.exit()
+
+            if (
+                stop_after_lift_waypoint_settle_steps is not None
+                and lift_waypoint_complete_step is not None
+                and global_step - lift_waypoint_complete_step >= stop_after_lift_waypoint_settle_steps
+            ):
+                grasp_only_result = {
+                    "pickup_success": pickup_success,
+                    "stopped_after_pickup": True,
+                    "final_position": np.array(piece_pos, dtype=float),
+                    "final_tilt_deg": piece_tilt_deg(piece_ids[0]),
+                    "trajectory_valid": True,
+                    "reject_reason": None,
+                }
+                if return_metrics:
+                    return grasp_only_result
+                return pickup_success
 
             if (
                 piece_was_lifted

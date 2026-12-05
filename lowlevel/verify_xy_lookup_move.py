@@ -113,6 +113,8 @@ def main() -> int:
         "verified_success": verified_success,
         "video_recorded": args.video,
         "replay_strategy": replay_strategy,
+        "lookup_board_origin": search.get("board_origin"),
+        "replay_board_origin": list(sim.board_origin),
         "result": result,
     }
     summary_path = output_dir / "summary.json"

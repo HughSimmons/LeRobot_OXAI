@@ -13,12 +13,13 @@ import json
 import math
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import pybullet as p
 
 from board_coordinates import (
+    DEFAULT_BOARD_ORIGIN,
     FILES,
     XYPoint,
     location_label,
@@ -128,7 +129,7 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def nearest_board_square(point: XYPoint) -> str:
+def nearest_board_square(point: XYPoint, board_origin: Sequence[float] = DEFAULT_BOARD_ORIGIN) -> str:
     return min(
         (
             f"{file}{rank}"
@@ -136,16 +137,18 @@ def nearest_board_square(point: XYPoint) -> str:
             for rank in range(1, 9)
         ),
         key=lambda square: (
-            (point.x - square_center_world_xy(square)[0]) ** 2
-            + (point.y - square_center_world_xy(square)[1]) ** 2,
+            (point.x - square_center_world_xy(square, board_origin=board_origin)[0]) ** 2
+            + (point.y - square_center_world_xy(square, board_origin=board_origin)[1]) ** 2,
             square,
         ),
     )
 
 
-def default_move_steps_for_points(start: XYPoint, target: XYPoint) -> tuple[int, dict[str, Any]]:
-    start_square = nearest_board_square(start)
-    target_square = nearest_board_square(target)
+def default_move_steps_for_points(
+    start: XYPoint, target: XYPoint, board_origin: Sequence[float] = DEFAULT_BOARD_ORIGIN,
+) -> tuple[int, dict[str, Any]]:
+    start_square = nearest_board_square(start, board_origin=board_origin)
+    target_square = nearest_board_square(target, board_origin=board_origin)
     square_distance = abs(ord(start_square[0]) - ord(target_square[0])) + abs(
         int(start_square[1]) - int(target_square[1])
     )
@@ -680,12 +683,14 @@ def main() -> int:
             raise ValueError(f"{label} XY point is outside the chessboard: {point.as_xy()}")
     move_id = f"{location_label(start)}_to_{location_label(target)}"
     if args.move_steps is None:
-        args.move_steps, move_steps_policy = default_move_steps_for_points(start, target)
+        args.move_steps, move_steps_policy = default_move_steps_for_points(
+            start, target, board_origin=sim.board_origin,
+        )
     else:
         move_steps_policy = {
             "source": "explicit_cli_override",
-            "start_square": nearest_board_square(start),
-            "target_square": nearest_board_square(target),
+            "start_square": nearest_board_square(start, board_origin=sim.board_origin),
+            "target_square": nearest_board_square(target, board_origin=sim.board_origin),
             "square_distance": None,
             "use_long_transport": args.move_steps
             == sim.LONG_TRANSPORT_MOVE_STEPS_PER_WAYPOINT,
@@ -697,6 +702,7 @@ def main() -> int:
     )
     candidate_db_path = args.candidate_db.expanduser().resolve()
     search_metadata = {
+        "board_origin": list(sim.board_origin),
         "stop_on_first_success": not args.full_grid,
         "grid_order": "nearest_physical_delta",
         "grid_radius": args.grid_radius,

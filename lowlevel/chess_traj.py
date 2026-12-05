@@ -1243,7 +1243,10 @@ def pickupmove_traj(
     jntslist = []
     # Files outside this set, including all a-file destinations, use the
     # near-square downward pose.
-    far_rows = ["f","g", "h"]
+    # TEMPORARY EXPERIMENT: "f" excluded to test whether the far-pose switch
+    # (not the grasp offset) is what's blocking f-file RL pickups. Revert
+    # after this experiment -- see offset_predictor.py seed-4 run.
+    far_rows = ["g", "h"]
     # far_rows = []
 
     from_file = location_file(from_square, board_origin=board_origin)
