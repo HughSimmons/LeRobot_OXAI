@@ -424,6 +424,10 @@ def active_piece_config():
 
 PIECE_CONFIG = active_piece_config()
 PIECE_LIFTED_Z_THRESHOLD = PIECE_CONFIG["lifted_z_threshold"]
+# Alternative to the fixed absolute PIECE_LIFTED_Z_THRESHOLD: how far above the
+# piece's own resting z (captured fresh each call, right after state restore)
+# it must rise to count as lifted. See run_sim_move's lift_threshold_mode.
+LIFT_RISE_ABOVE_START_M = 0.01
 PIECE_DROPPED_Z_THRESHOLD = PIECE_CONFIG["dropped_z_threshold"]
 PIECE_DYNAMICS = PIECE_CONFIG["dynamics"]
 SOLVER_ITERATIONS = 200
@@ -1141,7 +1145,22 @@ def run_sim_move(
     lower_place_path_bias=None,
     trajectory_home_joints=None,
     stop_after_lift_waypoint_settle_steps=None,
+    lift_threshold_mode="relative_to_start",
+    lift_rise_above_start_m=LIFT_RISE_ABOVE_START_M,
 ):
+    # lift_threshold_mode (default "absolute" = unchanged behaviour): "absolute"
+    # checks piece_z against the fixed PIECE_LIFTED_Z_THRESHOLD (a world-frame
+    # z coordinate baked into the piece config). "relative_to_start" instead
+    # checks piece_z against piece_start_z + lift_rise_above_start_m -- the
+    # piece's own resting z at the top of this call, plus a fixed rise (default
+    # LIFT_RISE_ABOVE_START_M = 1cm). This matters because a piece can rest at
+    # slightly different z depending on tilt/settling from the previous call's
+    # restoreState, so "did it clear a fixed world height" and "did it rise a
+    # fixed amount off wherever it started" are not quite the same check --
+    # relative_to_start is less sensitive to that per-episode baseline noise,
+    # at the cost of not being comparable across pieces/configs with a different
+    # resting height.
+    #
     # stop_after_lift_waypoint_settle_steps (default None = unchanged behaviour):
     # once the lift waypoint (the move right after closeidx, i.e. gripper closed
     # and risen to lift_height) finishes, step this many more frames to settle,
@@ -1181,6 +1200,9 @@ def run_sim_move(
     video_enabled = video_context is not None or (video_on if record_video is None else record_video)
     robot_id = world["robot_id"]
     piece_ids = world["piece_ids"]
+    # Resting z right after state restore, before any joint motion -- the basis
+    # for lift_threshold_mode="relative_to_start" below.
+    piece_start_z = p.getBasePositionAndOrientation(piece_ids[0])[0][2]
 
     active_trajectory_home = trajectory_home_joints
     if active_trajectory_home is None:
@@ -1221,7 +1243,12 @@ def run_sim_move(
         and "premature_drop_z_threshold" in trajectory_override
     ):
         premature_drop_z_threshold = trajectory_override["premature_drop_z_threshold"]
-    lifted_z_threshold = PIECE_LIFTED_Z_THRESHOLD
+    if lift_threshold_mode == "relative_to_start":
+        lifted_z_threshold = piece_start_z + lift_rise_above_start_m
+    elif lift_threshold_mode == "absolute":
+        lifted_z_threshold = PIECE_LIFTED_Z_THRESHOLD
+    else:
+        raise ValueError(f"lift_threshold_mode must be 'absolute' or 'relative_to_start', got {lift_threshold_mode!r}")
 
     if trajectory_fk_error > MAX_TRAJECTORY_FK_ERROR:
         expected_piece_pos = np.array(chess_to_xy(sq2, board_origin=board_origin))
@@ -1517,6 +1544,8 @@ def run_sim_move(
                     "final_tilt_deg": piece_tilt_deg(piece_ids[0]),
                     "trajectory_valid": True,
                     "reject_reason": None,
+                    "lifted_z_threshold": lifted_z_threshold,
+                    "piece_start_z": piece_start_z,
                 }
                 if return_metrics:
                     return grasp_only_result
@@ -1639,6 +1668,7 @@ def run_sim_move(
             "release_target_z": release_target_z,
             "premature_drop_z_threshold": premature_drop_z_threshold,
             "lifted_z_threshold": lifted_z_threshold,
+            "piece_start_z": piece_start_z,
             "premature_drop": premature_drop,
             "premature_drop_step": premature_drop_step,
             "premature_drop_move_idx": premature_drop_move_idx,

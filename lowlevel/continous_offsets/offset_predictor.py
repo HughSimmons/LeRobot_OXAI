@@ -84,14 +84,30 @@ from build_general_xy_lookup import (
 )
 from chess_traj import lift_height_for_square
 import multisim_chess_fast as sim
+from dls_planner_adapter import build_dls_trajectory_override
 
 TARGET_SQUARE = "d6"
-MAX_DELTA_M = 0.01  # cap the actor's grasp-offset correction, metres
+MAX_DELTA_M = 0.0225  # cap the actor's grasp-offset correction, metres (was 0.01 through
+# the 540-update checkpoint, then 0.015 through the 15mm-cap overnight checkpoint -- see
+# --rescale-checkpoint-cap for resuming from a checkpoint trained under a different cap
+# without an initial behaviour jump)
 CLIP_EPS = 0.2       # PPO's clipped-ratio range, [1-CLIP_EPS, 1+CLIP_EPS]
 VALUE_COEF = 0.5
 ENTROPY_COEF = 0.01
 ACTOR_INIT_SCALE = 1e-3  # keeps the actor's initial output near zero delta (i.e. near DEFAULT_GRASP_OFFSET)
 MIN_STD_M = 0.001  # floor on action std, metres -- stops PPO's entropy collapsing exploration to ~0
+# The board_origin x every existing checkpoint was trained under (0.2926, set in
+# multisim_chess_fast's SIM_BOARD_ORIGIN_X default). The policy's trunk takes raw
+# world xy, so if the physical board origin moves (e.g. testing SIM_BOARD_ORIGIN_X=
+# 0.27), a point at the same position *relative to the board* now arrives as a
+# different absolute number -- which would desync every existing checkpoint's
+# learned xy->offset mapping from the actual geometry it's being asked about.
+# policy_input_xy() below corrects for this: it shifts only the x the network
+# sees, by exactly how far board_origin has moved, so "same relative point" still
+# produces "same input number" regardless of where the board physically sits.
+# The real (unshifted) xy is still used for the actual simulated pick, and is what
+# gets logged -- only the network's *input* changes, nothing physical.
+TRAINED_BOARD_ORIGIN_X = 0.2926
 # --grasp-only: stop the sim once the lift waypoint finishes, skipping
 # transport/place/release entirely -- most of an episode's simulated time, since
 # place offset is fixed and never learned anyway. Triggers on reaching that
@@ -147,9 +163,37 @@ class ActorCritic(nn.Module):
         return dist, value
 
 
-def sample_pickup_xy() -> np.ndarray:
+def policy_input_xy(xy: torch.Tensor) -> torch.Tensor:
+    """Shift xy's x-component by (TRAINED_BOARD_ORIGIN_X - sim.board_origin[0])
+    before it reaches the policy -- see TRAINED_BOARD_ORIGIN_X's comment above.
+    A no-op whenever board_origin[0] matches what the running checkpoint was
+    trained under (the common case); only matters when testing a moved board.
+    """
+    shift = TRAINED_BOARD_ORIGIN_X - sim.board_origin[0]
+    if shift == 0.0:
+        return xy
+    offset = torch.zeros_like(xy[..., :2])
+    offset[..., 0] = shift
+    return xy + offset
+
+
+FILES = "abcdefgh"
+
+
+def sample_pickup_xy(restrict_file: str | None = None) -> np.ndarray:
+    """Sample a continuous pickup xy, uniformly across the whole board by
+    default. restrict_file (e.g. "h") instead samples x only within that
+    file's column (margin-adjusted), while y still ranges over the full
+    board -- i.e. "any rank of file h" rather than any square on the board.
+    """
     x_min, x_max, y_min, y_max = sim.board_xy_bounds()
     margin = 0.02  # keep off the board edge
+    if restrict_file is not None:
+        file_idx = FILES.index(restrict_file)
+        square_size = (x_max - x_min) / 8.0
+        x_min = x_min + file_idx * square_size
+        x_max = x_min + square_size
+        margin = square_size * 0.1  # a file is much narrower than the whole board
     x = np.random.uniform(x_min + margin, x_max - margin)
     y = np.random.uniform(y_min + margin, y_max - margin)
     return np.array([x, y], dtype=np.float32)
@@ -170,7 +214,10 @@ def grasp_only_is_suitable(result: dict) -> bool:
     return bool(result.get("pickup_success"))
 
 
-def run_episode(xy: np.ndarray, grasp_offset: np.ndarray, grasp_only: bool = False) -> float:
+def run_episode(
+    xy: np.ndarray, grasp_offset: np.ndarray, grasp_only: bool = False, planner: str = "chess_traj",
+    lift_threshold_mode: str = "relative_to_start",
+) -> float:
     """Run one pick (-and-place, unless grasp_only) in sim at the real xy with
     grasp_offset; return +-1 reward.
 
@@ -187,6 +234,21 @@ def run_episode(xy: np.ndarray, grasp_offset: np.ndarray, grasp_only: bool = Fal
     episode's simulated time -- since place offset is fixed, never learned.
     Triggers on that waypoint, not on pickup_success, so failed grasps are sped
     up the same as successful ones.
+
+    planner="dls" replaces chess_traj's trajectory generation with
+    dls_planner_adapter's DLSNullspacePlanner, via run_sim_move's
+    trajectory_override seam -- everything downstream (PyBullet stepping,
+    success scoring) is unchanged. build_dls_trajectory_override() returns the
+    DLS planner's sparse key-waypoint array (not its dense 240 Hz commands), so
+    the usual move_steps smoothing (run_sim_move's own interpolate_joints())
+    still applies, same as for chess_traj's output.
+
+    lift_threshold_mode (only affects grasp_only's pickup_success, see
+    run_sim_move): "absolute" (default) checks against a fixed world-frame z;
+    "relative_to_start" instead requires the piece to rise a fixed amount above
+    its own resting z for this episode, which found far-file (esp. h) training
+    was discounting a lot of near-misses as outright failures under the fixed
+    threshold.
     """
     start = XYPoint(float(xy[0]), float(xy[1]))
     target = XYPoint(*sim.location_world_xy(TARGET_SQUARE, board_origin=sim.board_origin))
@@ -194,13 +256,28 @@ def run_episode(xy: np.ndarray, grasp_offset: np.ndarray, grasp_only: bool = Fal
     lift_height = lift_height_for_square(TARGET_SQUARE)
     world = sim.setup_sim_world(start)
     try:
-        result = sim.run_sim_move(
-            world, start, target, grasp_offset,
-            place_offset=DEFAULT_PLACE_OFFSET, return_metrics=True,
-            record_video=False, move_steps_per_waypoint=move_steps,
-            lift_height=lift_height, placement_lower_steps=10,
-            stop_after_lift_waypoint_settle_steps=GRASP_ONLY_SETTLE_STEPS if grasp_only else None,
-        )
+        if planner == "dls":
+            trajectory_override = build_dls_trajectory_override(
+                start, TARGET_SQUARE, grasp_offset, place_offset=DEFAULT_PLACE_OFFSET,
+            )
+            result = sim.run_sim_move(
+                world, start, target, grasp_offset,
+                place_offset=DEFAULT_PLACE_OFFSET, return_metrics=True,
+                record_video=False, move_steps_per_waypoint=move_steps,
+                lift_height=lift_height, placement_lower_steps=10,
+                stop_after_lift_waypoint_settle_steps=GRASP_ONLY_SETTLE_STEPS if grasp_only else None,
+                trajectory_override=trajectory_override,
+                lift_threshold_mode=lift_threshold_mode,
+            )
+        else:
+            result = sim.run_sim_move(
+                world, start, target, grasp_offset,
+                place_offset=DEFAULT_PLACE_OFFSET, return_metrics=True,
+                record_video=False, move_steps_per_waypoint=move_steps,
+                lift_height=lift_height, placement_lower_steps=10,
+                stop_after_lift_waypoint_settle_steps=GRASP_ONLY_SETTLE_STEPS if grasp_only else None,
+                lift_threshold_mode=lift_threshold_mode,
+            )
     finally:
         p.removeState(world["state_id"])
     is_suitable = grasp_only_is_suitable if grasp_only else result_is_suitable
@@ -252,21 +329,26 @@ def run_episode_subprocess(xy: np.ndarray, grasp_offset: np.ndarray) -> float:
         shutil.rmtree(output_dir, ignore_errors=True)
 
 
-def _run_one_episode(task: tuple[str, np.ndarray, np.ndarray, bool]) -> float:
+def _run_one_episode(task: tuple[str, np.ndarray, np.ndarray, bool, str, str]) -> float:
     """Top-level (picklable) dispatch for pool workers: run exactly one
     episode's simulation. Each worker process gets its own PyBullet physics
     client the first time run_episode()/run_episode_subprocess() calls
     sim.setup_sim_world() -- nothing to initialise explicitly here.
     """
-    sim_method, xy, grasp_offset, grasp_only = task
+    sim_method, xy, grasp_offset, grasp_only, planner, lift_threshold_mode = task
     if sim_method == "subprocess":
         return run_episode_subprocess(xy, grasp_offset)
-    return run_episode(xy, grasp_offset, grasp_only=grasp_only)
+    return run_episode(
+        xy, grasp_offset, grasp_only=grasp_only, planner=planner,
+        lift_threshold_mode=lift_threshold_mode,
+    )
 
 
 def collect_batch(
     policy: ActorCritic, batch_size: int, sim_method: str = "inprocess", grasp_only: bool = False,
     log_path: Path | None = None, update_idx: int | None = None, pool: "mp.pool.Pool | None" = None,
+    planner: str = "chess_traj", restrict_file: str | None = None,
+    lift_threshold_mode: str = "relative_to_start",
 ):
     """Roll out batch_size episodes under the current policy (no grad).
 
@@ -276,12 +358,15 @@ def collect_batch(
     this process -- see _run_one_episode and the module docstring's --workers
     section. grasp_only is only supported for sim_method="inprocess" --
     build_general_xy_lookup.py (the subprocess path) has no equivalent flag.
+    planner is likewise inprocess-only (see parse_args()'s --planner check).
+    restrict_file, if set, samples every episode's xy from only that file
+    (see sample_pickup_xy()) instead of the whole board.
     """
     xy_batch, delta_batch, old_log_prob_batch, value_batch = [], [], [], []
     for _ in range(batch_size):
-        xy = sample_pickup_xy()
+        xy = sample_pickup_xy(restrict_file=restrict_file)
         with torch.no_grad():
-            dist, value = policy(torch.from_numpy(xy))
+            dist, value = policy(policy_input_xy(torch.from_numpy(xy)))
             delta = dist.sample()
             log_prob = dist.log_prob(delta).sum()
         xy_batch.append(xy)
@@ -290,14 +375,18 @@ def collect_batch(
         value_batch.append(value)
 
     grasp_offsets = [DEFAULT_GRASP_OFFSET + delta.numpy() for delta in delta_batch]
-    tasks = [(sim_method, xy_batch[i], grasp_offsets[i], grasp_only) for i in range(batch_size)]
+    tasks = [
+        (sim_method, xy_batch[i], grasp_offsets[i], grasp_only, planner, lift_threshold_mode)
+        for i in range(batch_size)
+    ]
     reward_batch = pool.map(_run_one_episode, tasks) if pool is not None else [_run_one_episode(t) for t in tasks]
 
     if log_path is not None:
         for xy, grasp_offset, reward in zip(xy_batch, grasp_offsets, reward_batch):
             log_episode(
                 log_path, xy, grasp_offset, reward,
-                update=update_idx, sim_method=sim_method, grasp_only=grasp_only,
+                update=update_idx, sim_method=sim_method, grasp_only=grasp_only, planner=planner,
+                restrict_file=restrict_file, lift_threshold_mode=lift_threshold_mode,
             )
 
     return (
@@ -314,8 +403,9 @@ def ppo_update(policy: ActorCritic, optimizer, batch, epochs: int) -> None:
     advantage = reward - old_value
     advantage = (advantage - advantage.mean()) / (advantage.std() + 1e-8)
 
+    xy_for_policy = policy_input_xy(xy)
     for _ in range(epochs):
-        dist, value = policy(xy)
+        dist, value = policy(xy_for_policy)
         new_log_prob = dist.log_prob(delta).sum(dim=-1)
         ratio = torch.exp(new_log_prob - old_log_prob)
 
@@ -335,12 +425,32 @@ def train(
     sim_method: str = "inprocess", seed: int | None = None, grasp_only: bool = False,
     log_path: Path | None = DEFAULT_EPISODE_LOG_PATH, workers: int = 1,
     checkpoint_path: Path | None = DEFAULT_CHECKPOINT_PATH, checkpoint_every: int = 25,
+    planner: str = "chess_traj", init_checkpoint: Path | None = None,
+    restrict_file: str | None = None, rescale_checkpoint_cap: float | None = None,
+    lift_threshold_mode: str = "relative_to_start",
 ) -> None:
     if seed is not None:
         np.random.seed(seed)
         torch.manual_seed(seed)
     sim.ensure_physics_connected()
     policy = ActorCritic()
+    if init_checkpoint is not None:
+        state_dict = torch.load(init_checkpoint, weights_only=True)
+        if rescale_checkpoint_cap is not None:
+            # The checkpoint's actor_mean was trained under a different MAX_DELTA_M
+            # cap. tanh(k*z) ~= k*tanh(z) away from saturation, so pre-scaling the
+            # linear layer by k = old_cap/new_cap keeps mean_delta = MAX_DELTA_M *
+            # tanh(...) close to the checkpoint's original output on load (exact at
+            # z=0, a good approximation elsewhere, and -- unlike leaving the weights
+            # unscaled -- it explicitly pulls previously-saturated outputs (e.g. near
+            # the old cap at far squares) back off the tanh plateau, giving training a
+            # live gradient there again instead of a flat one).
+            scale = rescale_checkpoint_cap / MAX_DELTA_M
+            state_dict["actor_mean.weight"] = state_dict["actor_mean.weight"] * scale
+            state_dict["actor_mean.bias"] = state_dict["actor_mean.bias"] * scale
+            print(f"Rescaled actor_mean by {scale:.4f} ({rescale_checkpoint_cap}m cap -> {MAX_DELTA_M}m cap) before loading")
+        policy.load_state_dict(state_dict)
+        print(f"Resumed policy weights from {init_checkpoint}")
     optimizer = torch.optim.Adam(policy.parameters(), lr=lr)
     if log_path is not None:
         print(f"Logging each episode to {log_path}")
@@ -352,7 +462,8 @@ def train(
         for update in range(1, updates + 1):
             batch = collect_batch(
                 policy, batch_size, sim_method=sim_method, grasp_only=grasp_only,
-                log_path=log_path, update_idx=update, pool=pool,
+                log_path=log_path, update_idx=update, pool=pool, planner=planner,
+                restrict_file=restrict_file, lift_threshold_mode=lift_threshold_mode,
             )
             _, delta, _, reward, _ = batch
             ppo_update(policy, optimizer, batch, epochs)
@@ -417,7 +528,53 @@ def parse_args() -> argparse.Namespace:
              "to the final save, so this guarantees a recent checkpoint survives that "
              "case. Default: 25. Pass 0 to disable periodic saves (end-of-run save only).",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--init-checkpoint", type=str, default=None,
+        help="load this policy_checkpoint*.pt's weights before training starts, to "
+             "continue training an existing run rather than starting from scratch. "
+             "Optimizer/PPO state is not saved/restored -- only the policy weights "
+             "(Adam restarts fresh each time). Default: start from scratch.",
+    )
+    parser.add_argument(
+        "--planner", choices=["chess_traj", "dls"], default="chess_traj",
+        help="chess_traj (default) uses the existing per-waypoint IK chain in "
+             "chess_traj.pickupmove_traj_with_metrics(). dls uses planner_dls's "
+             "DLSNullspacePlanner (coupled pick/place attitude-matched IK, no fixed "
+             "far-square fallback pose) via dls_planner_adapter, with collision "
+             "awareness disabled for this first pass. inprocess only -- see "
+             "--sim-method.",
+    )
+    parser.add_argument(
+        "--rescale-checkpoint-cap", type=float, default=None,
+        help="the MAX_DELTA_M (metres) that --init-checkpoint's policy was trained "
+             "under, if different from this run's (current default: "
+             f"{MAX_DELTA_M}m). When given, actor_mean's weight/bias are pre-scaled "
+             "by old_cap/new_cap before loading, so the resumed policy's initial "
+             "output closely matches the checkpoint's original behaviour instead of "
+             "jumping by the cap ratio. Default: load unscaled (exact match only if "
+             "the cap hasn't changed).",
+    )
+    parser.add_argument(
+        "--restrict-file", type=str, default=None, choices=list(FILES),
+        help="sample every episode's pickup xy from only this board file (any "
+             "rank, same margin logic as the whole-board case) instead of the "
+             "whole board. Default: sample from the whole board as usual.",
+    )
+    parser.add_argument(
+        "--lift-threshold-mode", choices=["absolute", "relative_to_start"], default="relative_to_start",
+        help="how --grasp-only's pickup_success is decided (see "
+             "run_sim_move's lift_threshold_mode). 'relative_to_start' (default, "
+             "as of the 22.5mm-cap line of runs) requires a fixed rise above the "
+             "piece's own resting z for that episode; 'absolute' (the original "
+             "behaviour) instead checks piece_z against a fixed world-frame "
+             "height, which was found to misclassify most of file h's "
+             "near-misses as outright failures.",
+    )
+    args = parser.parse_args()
+    if args.planner == "dls" and args.sim_method == "subprocess":
+        parser.error("--planner dls is only supported with --sim-method inprocess "
+                      "(build_general_xy_lookup.py's own CLI isn't wired to it yet)")
+    return args
 
 
 if __name__ == "__main__":
@@ -427,5 +584,8 @@ if __name__ == "__main__":
         sim_method=args.sim_method, seed=args.seed, grasp_only=args.grasp_only,
         log_path=Path(args.log_path) if args.log_path else None, workers=args.workers,
         checkpoint_path=Path(args.checkpoint_path) if args.checkpoint_path else None,
-        checkpoint_every=args.checkpoint_every,
+        checkpoint_every=args.checkpoint_every, planner=args.planner,
+        init_checkpoint=Path(args.init_checkpoint) if args.init_checkpoint else None,
+        restrict_file=args.restrict_file, rescale_checkpoint_cap=args.rescale_checkpoint_cap,
+        lift_threshold_mode=args.lift_threshold_mode,
     )
