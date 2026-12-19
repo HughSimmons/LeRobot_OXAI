@@ -198,3 +198,22 @@ def build_dls_trajectory_override(
         "dls_min_transit_clearance_mm": float(result.min_transit_clearance_mm),
     }
     return {"movelist": movelist, "closeidx": closeidx, "traj_metrics": traj_metrics}
+
+
+def baseline_fixed_jaw_tip_xyz(start: XYPoint, target_square: str) -> np.ndarray:
+    """Fixed-jaw tip's world position (see multisim_chess_fast.FIXED_JAW_TIP_LOCAL_OFFSET)
+    at the close waypoint, planned with pinch_offset_tcp_m=0 -- a deterministic
+    function of pickup xy alone (the DLS planner's nullspace wrist-roll choice
+    rotates smoothly with reach, even at zero grasp offset -- see the board-wide
+    direction/magnitude survey this was built to expose as a policy input),
+    independent of whatever grasp_offset the policy ends up choosing for that
+    episode. Computed purely analytically via planner_dls's own FK -- no PyBullet,
+    cheap enough to call once per episode before the action is even sampled.
+    """
+    override = build_dls_trajectory_override(start, target_square, np.zeros(3))
+    q_deg = override["movelist"][override["closeidx"]]
+    kin = _get_kinematics()
+    T_gripper = kin.fk_all_links_batch(q_deg)["gripper"][0]
+    pos = T_gripper[:3, 3]
+    R = T_gripper[:3, :3]
+    return pos + R @ sim.FIXED_JAW_TIP_LOCAL_OFFSET

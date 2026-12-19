@@ -428,6 +428,29 @@ PIECE_LIFTED_Z_THRESHOLD = PIECE_CONFIG["lifted_z_threshold"]
 # piece's own resting z (captured fresh each call, right after state restore)
 # it must rise to count as lifted. See run_sim_move's lift_threshold_mode.
 LIFT_RISE_ABOVE_START_M = 0.01
+# Minimum 3D displacement from the piece's resting position (captured right
+# after state restore) that counts as a real disturbance rather than ordinary
+# physics-settling jitter, for piece_disturbed_before_close below.
+PIECE_DISTURBANCE_THRESHOLD_M = 0.001
+# The fixed (non-actuated) jaw's tip, as a constant offset in gripper_link's own
+# local frame -- identified by diffing renders at the gripper joint's two URDF
+# limits (only the moving jaw's prong changes) and then raycasting through the
+# unchanged prong's tip pixel for its exact mesh-surface coordinate. Verified to
+# reproduce the same physical point at both joint extremes. A property of the
+# URDF mesh alone, so it's a constant, not re-derived per episode -- recovering
+# its current world position just needs gripper_link's live transform:
+#   frame_pos, frame_orn = p.getLinkState(robot_id, GRIPPER_LINK_INDEX, computeForwardKinematics=1)[4:6]
+#   R = np.array(p.getMatrixFromQuaternion(frame_orn)).reshape(3, 3)
+#   tip_world = np.array(frame_pos) + R @ FIXED_JAW_TIP_LOCAL_OFFSET
+GRIPPER_LINK_INDEX = 4
+FIXED_JAW_TIP_LOCAL_OFFSET = np.array([-0.014399089235427754, 0.005919599983328926, -0.09705744660819966])
+
+
+def fixed_jaw_tip_world_pos(robot_id):
+    """Current world position of the fixed jaw's tip (see FIXED_JAW_TIP_LOCAL_OFFSET)."""
+    frame_pos, frame_orn = p.getLinkState(robot_id, GRIPPER_LINK_INDEX, computeForwardKinematics=1)[4:6]
+    R = np.array(p.getMatrixFromQuaternion(frame_orn)).reshape(3, 3)
+    return np.array(frame_pos) + R @ FIXED_JAW_TIP_LOCAL_OFFSET
 PIECE_DROPPED_Z_THRESHOLD = PIECE_CONFIG["dropped_z_threshold"]
 PIECE_DYNAMICS = PIECE_CONFIG["dynamics"]
 SOLVER_ITERATIONS = 200
@@ -1200,9 +1223,11 @@ def run_sim_move(
     video_enabled = video_context is not None or (video_on if record_video is None else record_video)
     robot_id = world["robot_id"]
     piece_ids = world["piece_ids"]
-    # Resting z right after state restore, before any joint motion -- the basis
-    # for lift_threshold_mode="relative_to_start" below.
-    piece_start_z = p.getBasePositionAndOrientation(piece_ids[0])[0][2]
+    # Resting position right after state restore, before any joint motion --
+    # the basis for lift_threshold_mode="relative_to_start" below, and for
+    # detecting any pre-close disturbance (see piece_disturbed_before_close).
+    piece_start_pos = np.array(p.getBasePositionAndOrientation(piece_ids[0])[0], dtype=float)
+    piece_start_z = piece_start_pos[2]
 
     active_trajectory_home = trajectory_home_joints
     if active_trajectory_home is None:
@@ -1375,6 +1400,24 @@ def run_sim_move(
     current_start_pos = moves[0][0].copy()
     current_target_pos, move_steps, move_name = moves[0]
 
+    # Piece-to-fixed-jaw-tip distance (and the raw vector/positions it's derived
+    # from, for direction analysis), captured once at the first step of the
+    # closeidx move block (i.e. the robot has just arrived at the pre-grasp
+    # waypoint, before the gripper starts closing) -- see FIXED_JAW_TIP_LOCAL_OFFSET.
+    piece_to_fixed_jaw_dist_at_close = None
+    piece_pos_at_close = None
+    fixed_jaw_tip_pos_at_close = None
+    gripper_link_orn_at_close = None
+
+    # Whether the piece was disturbed (moved more than
+    # PIECE_DISTURBANCE_THRESHOLD_M from its resting position) at any point
+    # before the robot arrives at closeidx -- i.e. before the gripper starts
+    # closing. Catches the gripper clipping/colliding with the piece on
+    # approach, before it's level with the pick position, which a pure
+    # pickup_success check can't distinguish from a clean approach.
+    piece_disturbed_before_close = False
+    piece_max_disturbance_before_close_m = 0.0
+
     pickup_success = False
     piece_was_lifted = False
     lift_waypoint_complete_step = None
@@ -1504,6 +1547,27 @@ def run_sim_move(
             piece_pos, _ = p.getBasePositionAndOrientation(piece_ids[0])  # Get position of the first piece
             piece_z = piece_pos[2]
 
+            if move_idx < closeidx:
+                disturbance_m = float(np.linalg.norm(np.array(piece_pos) - piece_start_pos))
+                if disturbance_m > piece_max_disturbance_before_close_m:
+                    piece_max_disturbance_before_close_m = disturbance_m
+                if disturbance_m > PIECE_DISTURBANCE_THRESHOLD_M:
+                    piece_disturbed_before_close = True
+
+            if (
+                piece_to_fixed_jaw_dist_at_close is None
+                and robot_id is not None
+                and move_idx == closeidx
+                and move_local_step == 0
+            ):
+                tip_pos = fixed_jaw_tip_world_pos(robot_id)
+                piece_to_fixed_jaw_dist_at_close = float(np.linalg.norm(np.array(piece_pos) - tip_pos))
+                piece_pos_at_close = np.array(piece_pos, dtype=float)
+                fixed_jaw_tip_pos_at_close = tip_pos
+                gripper_link_orn_at_close = p.getLinkState(
+                    robot_id, GRIPPER_LINK_INDEX, computeForwardKinematics=1
+                )[5]
+
             if move_idx < release_move_idx:
                 min_pre_release_piece_z = min(
                     min_pre_release_piece_z,
@@ -1546,6 +1610,12 @@ def run_sim_move(
                     "reject_reason": None,
                     "lifted_z_threshold": lifted_z_threshold,
                     "piece_start_z": piece_start_z,
+                    "piece_to_fixed_jaw_dist_at_close": piece_to_fixed_jaw_dist_at_close,
+                    "piece_pos_at_close": piece_pos_at_close,
+                    "fixed_jaw_tip_pos_at_close": fixed_jaw_tip_pos_at_close,
+                    "gripper_link_orn_at_close": gripper_link_orn_at_close,
+                    "piece_disturbed_before_close": piece_disturbed_before_close,
+                    "piece_max_disturbance_before_close_m": piece_max_disturbance_before_close_m,
                 }
                 if return_metrics:
                     return grasp_only_result
@@ -1669,6 +1739,10 @@ def run_sim_move(
             "premature_drop_z_threshold": premature_drop_z_threshold,
             "lifted_z_threshold": lifted_z_threshold,
             "piece_start_z": piece_start_z,
+            "piece_to_fixed_jaw_dist_at_close": piece_to_fixed_jaw_dist_at_close,
+            "piece_pos_at_close": piece_pos_at_close,
+            "fixed_jaw_tip_pos_at_close": fixed_jaw_tip_pos_at_close,
+            "gripper_link_orn_at_close": gripper_link_orn_at_close,
             "premature_drop": premature_drop,
             "premature_drop_step": premature_drop_step,
             "premature_drop_move_idx": premature_drop_move_idx,
